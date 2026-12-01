@@ -46,6 +46,12 @@
 #include "control/waypoint_navigator.hpp"
 #include "utils/data_logger.hpp"
 #include "estimation/state_estimator.hpp"
+#include "../firmware_esp32/flight_config.h"
+#include "../firmware_esp32/itsmc_controller.hpp"
+#include "../firmware_esp32/rl_critic_controller.hpp"
+#include "controllers/position_controller.hpp"
+#include "controllers/altitude_controller.hpp"
+#include "controllers/motor_mixer.hpp"
 
 // Cấu trúc gói tin UDP truyền từ Tay cầm Xbox 360
 #pragma pack(push, 1)
@@ -78,16 +84,23 @@ constexpr uint16_t XBOX_BTN_B          = 0x2000;
 constexpr uint16_t XBOX_BTN_X          = 0x4000;
 constexpr uint16_t XBOX_BTN_Y          = 0x8000;
 
-// Cấu hình bàn phím Non-blocking
+// Cấu hình bàn phím Non-blocking (tự bỏ qua an toàn khi chạy nền / không gắn TTY)
 void set_nonblocking_terminal(bool enable) {
+    if (!isatty(STDIN_FILENO) || tcgetpgrp(STDIN_FILENO) != getpgrp()) {
+        return;
+    }
     static struct termios oldt, newt;
+    static bool saved = false;
     if (enable) {
-        tcgetattr(STDIN_FILENO, &oldt);
+        if (!saved) {
+            if (tcgetattr(STDIN_FILENO, &oldt) != 0) return;
+            saved = true;
+        }
         newt = oldt;
         newt.c_lflag &= ~(ICANON | ECHO);
         tcsetattr(STDIN_FILENO, TCSANOW, &newt);
         fcntl(STDIN_FILENO, F_SETFL, fcntl(STDIN_FILENO, F_GETFL) | O_NONBLOCK);
-    } else {
+    } else if (saved) {
         tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
     }
 }
@@ -661,25 +674,30 @@ void on_world_odometry(const gz::msgs::Odometry& msg) {
 
 
 
-static const char* algo_mode_name(ControlAlgoMode m) {
+static const char* algo_mode_name(ControlAlgoMode m, bool is_iftsmc = false) {
     switch (m) {
-        case ALGO_ITSMC:     return "ITSMC";
+        case ALGO_ITSMC:     return is_iftsmc ? "IFTSMC" : "ITSMC";
         case ALGO_RL_CRITIC: return "RL-Critic+ESO";
         case ALGO_PID:       return "PID";
         default:             return "ITSMC";
     }
 }
 
-static std::string algo_log_subdir(ControlAlgoMode m) {
+static std::string algo_log_subdir(ControlAlgoMode m, bool is_iftsmc = false) {
     switch (m) {
-        case ALGO_ITSMC:     return "itsmc";
+        case ALGO_ITSMC:     return is_iftsmc ? "iftsmc" : "itsmc";
         case ALGO_RL_CRITIC: return "critic";
         case ALGO_PID:       return "pid";
         default:             return "itsmc";
     }
 }
 
-static ControlAlgoMode parse_algo_arg(const std::string& val) {
+static ControlAlgoMode parse_algo_arg(const std::string& val, bool& out_is_iftsmc) {
+    out_is_iftsmc = false;
+    if (val == "iftsmc" || val == "IFTSMC") {
+        out_is_iftsmc = true;
+        return ALGO_ITSMC;
+    }
     if (val == "2" || val == "rl" || val == "RL" || val == "critic" || val == "rl_critic" || val == "rl-critic") {
         return ALGO_RL_CRITIC;
     }
@@ -689,26 +707,267 @@ static ControlAlgoMode parse_algo_arg(const std::string& val) {
     return ALGO_ITSMC;
 }
 
+/**
+ * @brief Mô phỏng 1:1 lõi điều khiển ESP32 (200Hz) trực tiếp trên PC khi chạy --no-esp32
+ */
+class LocalFirmwareSim {
+public:
+    LocalFirmwareSim()
+        : mixer_(FlightConfig::Mixer::MAX_MOTOR_ROT_VELOCITY),
+          alt_pid_(FlightConfig::Altitude::HOVER_THRUST,
+                   FlightConfig::Altitude::KP_ALT,
+                   FlightConfig::Altitude::KI_ALT,
+                   FlightConfig::Altitude::KV_DAMPING),
+          itsmc_roll_(FlightConfig::ITSMC::ATT_K11, FlightConfig::ITSMC::ATT_K12,
+                      FlightConfig::ITSMC::ATT_K2,  FlightConfig::ITSMC::ATT_K3,
+                      FlightConfig::ITSMC::ATT_B_INV, FlightConfig::ITSMC::ATT_PHI_B,
+                      FlightConfig::ITSMC::ATT_EPS_LIN, FlightConfig::ITSMC::ALPHA,
+                      FlightConfig::ITSMC::ATT_MAX_INTEGRAL, FlightConfig::Attitude::MAX_TAU_ROLL),
+          itsmc_pitch_(FlightConfig::ITSMC::ATT_K11, FlightConfig::ITSMC::ATT_K12,
+                       FlightConfig::ITSMC::ATT_K2,  FlightConfig::ITSMC::ATT_K3,
+                       FlightConfig::ITSMC::ATT_B_INV, FlightConfig::ITSMC::ATT_PHI_B,
+                       FlightConfig::ITSMC::ATT_EPS_LIN, FlightConfig::ITSMC::ALPHA,
+                       FlightConfig::ITSMC::ATT_MAX_INTEGRAL, FlightConfig::Attitude::MAX_TAU_PITCH),
+          itsmc_yaw_(FlightConfig::ITSMC::YAW_K11, FlightConfig::ITSMC::YAW_K12,
+                     FlightConfig::ITSMC::YAW_K2,  FlightConfig::ITSMC::YAW_K3,
+                     FlightConfig::ITSMC::YAW_B_INV, FlightConfig::ITSMC::YAW_PHI_B,
+                     FlightConfig::ITSMC::YAW_EPS_LIN, FlightConfig::ITSMC::ALPHA,
+                     FlightConfig::ITSMC::YAW_MAX_INTEGRAL, FlightConfig::Attitude::MAX_TAU_YAW),
+          itsmc_alt_(FlightConfig::Altitude::HOVER_THRUST,
+                     FlightConfig::ITSMC::ALT_K11, FlightConfig::ITSMC::ALT_K12,
+                     FlightConfig::ITSMC::ALT_K2,  FlightConfig::ITSMC::ALT_K3,
+                     FlightConfig::ITSMC::ALT_B_INV,
+                     FlightConfig::Altitude::MIN_TOTAL_THRUST, FlightConfig::Altitude::MAX_TOTAL_THRUST,
+                     FlightConfig::ITSMC::ALT_PHI_B, FlightConfig::ITSMC::ALT_EPS_LIN) {
+        motor_speeds_.fill(0.0f);
+    }
+
+    ActuatorPacket step(const SensorPacket& s, float outer_dt = 0.010f) {
+        using namespace FlightConfig;
+        const int substeps = 2;
+        const float dt = outer_dt / static_cast<float>(substeps);
+        ActuatorPacket out{};
+        out.header[0] = 0x55;
+        out.header[1] = 0xAA;
+
+        for (int step_i = 0; step_i < substeps; ++step_i) {
+            if (!init_yaw_done_) {
+                target_yaw_rad_ = s.yaw;
+                pos_ctrl_.set_anchor(s.x, s.y);
+                rl_pos_ctrl_.set_anchor(s.x, s.y, s.z);
+                target_alt_ = s.z;
+                init_yaw_done_ = true;
+            }
+
+            ControlAlgoMode req_algo = (s.algo_mode <= ALGO_PID)
+                                           ? static_cast<ControlAlgoMode>(s.algo_mode)
+                                           : ALGO_ITSMC;
+            if (req_algo != active_algo_) {
+                int_roll_ = int_pitch_ = 0.0f;
+                itsmc_roll_.reset(); itsmc_pitch_.reset(); itsmc_yaw_.reset(); itsmc_alt_.reset();
+                alt_pid_.reset();
+                rl_pos_ctrl_.reset(); rl_att_ctrl_.reset();
+                pos_ctrl_.set_anchor(s.x, s.y);
+                rl_pos_ctrl_.set_anchor(s.x, s.y, target_alt_);
+                active_algo_ = req_algo;
+            }
+
+            bool cmd_armed = ((s.flags & CTRL_FLAG_ARMED) != 0) && ((s.flags & CTRL_FLAG_EMERGENCY) == 0);
+            if (!cmd_armed) {
+                state_ = State::DISARMED;
+            } else if (state_ == State::DISARMED) {
+                state_ = State::GROUND_IDLE;
+                target_alt_ = s.z;
+                pos_ctrl_.set_anchor(s.x, s.y);
+                rl_pos_ctrl_.set_anchor(s.x, s.y, s.z);
+            }
+
+            if (state_ == State::DISARMED) {
+                int_roll_ = int_pitch_ = 0.0f;
+                itsmc_roll_.reset(); itsmc_pitch_.reset(); itsmc_yaw_.reset(); itsmc_alt_.reset();
+                rl_pos_ctrl_.reset(); rl_att_ctrl_.reset();
+                target_alt_ = s.z;
+            } else if (state_ == State::GROUND_IDLE) {
+                if (s.cmd_alt_vel > 0.15f || (s.flags & CTRL_FLAG_TAKEOFF)) {
+                    state_ = State::FLYING;
+                    target_alt_ = std::max(s.z + 0.10f, 0.25f);
+                    pos_ctrl_.set_anchor(s.x, s.y);
+                    rl_pos_ctrl_.set_anchor(s.x, s.y, target_alt_);
+                    rl_att_ctrl_.reset();
+                    itsmc_alt_.reset();
+                }
+            } else {
+                bool alt_active = (s.flags & CTRL_FLAG_ALT_ACTIVE) != 0;
+                if (s.flags & CTRL_FLAG_TAKEOFF) {
+                    target_alt_ = std::min(FlightLogic::TAKEOFF_TARGET_ALT_M,
+                                           target_alt_ + FlightLogic::TAKEOFF_STEP_PER_TICK);
+                } else if (s.flags & CTRL_FLAG_LAND) {
+                    target_alt_ = std::max(0.05f, target_alt_ - FlightLogic::LAND_STEP_PER_TICK);
+                } else if (alt_active) {
+                    target_alt_ = DroneMath::clamp(target_alt_ + s.cmd_alt_vel * dt, 0.05f, FlightLogic::MAX_FLIGHT_ALT_M);
+                }
+                if (s.z < FlightLogic::TOUCHDOWN_ALT_THRESHOLD && (s.cmd_alt_vel < -0.1f || (s.flags & CTRL_FLAG_LAND))) {
+                    state_ = State::GROUND_IDLE;
+                    target_alt_ = s.z;
+                    itsmc_alt_.reset();
+                }
+            }
+
+            std::array<float, 4> raw_speeds{0.0f, 0.0f, 0.0f, 0.0f};
+            DroneControllers::PositionControlOutput pos_out;
+            if (state_ == State::GROUND_IDLE) {
+                raw_speeds.fill(Mixer::IDLE_MOTOR_ROT_VELOCITY);
+            } else if (state_ == State::FLYING) {
+                if (std::abs(s.cmd_yaw_rate) > 0.01f) {
+                    target_yaw_rad_ = DroneMath::normalize_angle(target_yaw_rad_ + s.cmd_yaw_rate * dt);
+                }
+                bool drv_x = (s.flags & CTRL_FLAG_DRIVING_X) != 0;
+                bool drv_y = (s.flags & CTRL_FLAG_DRIVING_Y) != 0;
+                bool alt_now = (s.flags & CTRL_FLAG_ALT_ACTIVE) != 0;
+                float target_vz = (s.flags & CTRL_FLAG_TAKEOFF)
+                                      ? (FlightLogic::TAKEOFF_STEP_PER_TICK / dt)
+                                      : ((s.flags & CTRL_FLAG_LAND) ? (-FlightLogic::LAND_STEP_PER_TICK / dt)
+                                                                    : (alt_now ? s.cmd_alt_vel : 0.0f));
+
+                float eff_thrust = Altitude::HOVER_THRUST;
+                float tgt_r = 0.0f, tgt_p = 0.0f;
+                float tau_r = 0.0f, tau_p = 0.0f, tau_y = 0.0f;
+
+                if (active_algo_ == ALGO_RL_CRITIC) {
+                    auto rl_out = rl_pos_ctrl_.update(
+                        s.x, s.y, s.z, s.vx, s.vy, s.vz, s.yaw,
+                        s.cmd_vx, s.cmd_vy, drv_x, drv_y,
+                        target_alt_, target_vz, Position::MAX_TILT_DRIVING_DEG, dt
+                    );
+                    pos_out.roll_deg = rl_out.roll_deg;
+                    pos_out.pitch_deg = rl_out.pitch_deg;
+                    pos_out.is_hover = rl_out.is_hover;
+                    pos_out.is_braking = rl_out.is_braking;
+                    eff_thrust = rl_out.total_thrust;
+                    if (s.z > FlightLogic::MIN_TAKEOFF_ALT_FOR_TILT) {
+                        tgt_r = DroneMath::deg2rad(pos_out.roll_deg);
+                        tgt_p = DroneMath::deg2rad(pos_out.pitch_deg);
+                    } else {
+                        rl_pos_ctrl_.set_anchor(s.x, s.y, target_alt_);
+                    }
+                    rl_att_ctrl_.update(tgt_r, tgt_p, target_yaw_rad_, s.roll, s.pitch, s.yaw,
+                                        s.p, s.q, s.r, dt, tau_r, tau_p, tau_y);
+                } else {
+                    pos_out = pos_ctrl_.update(s.x, s.y, s.vx, s.vy, s.yaw, s.cmd_vx, s.cmd_vy,
+                                               drv_x, drv_y, Position::MAX_TILT_DRIVING_DEG, dt);
+                    float total_thrust = (active_algo_ == ALGO_ITSMC)
+                                             ? itsmc_alt_.compute_thrust(target_alt_, s.z, s.vz, dt)
+                                             : alt_pid_.compute_thrust(target_alt_, s.z, s.vz, dt);
+                    float cos_t = std::max(Altitude::MIN_COS_TILT, std::cos(s.roll) * std::cos(s.pitch));
+                    eff_thrust = total_thrust / cos_t;
+                    if (s.z > FlightLogic::MIN_TAKEOFF_ALT_FOR_TILT) {
+                        tgt_r = DroneMath::deg2rad(pos_out.roll_deg);
+                        tgt_p = DroneMath::deg2rad(pos_out.pitch_deg);
+                    } else {
+                        pos_ctrl_.set_anchor(s.x, s.y);
+                    }
+                    if (active_algo_ == ALGO_ITSMC) {
+                        tau_r = itsmc_roll_.update(tgt_r, s.roll, s.p, dt);
+                        tau_p = itsmc_pitch_.update(tgt_p, s.pitch, s.q, dt);
+                        tau_y = itsmc_yaw_.update_error(DroneMath::normalize_angle(target_yaw_rad_ - s.yaw), s.r, dt);
+                    } else {
+                        float er = tgt_r - s.roll;
+                        int_roll_ = DroneMath::clamp(int_roll_ + er * dt, -Attitude::INT_ATT_LIMIT, Attitude::INT_ATT_LIMIT);
+                        tau_r = Attitude::KP_ATT * er + Attitude::KI_ATT * int_roll_ - Attitude::KD_ATT * s.p;
+                        float ep = tgt_p - s.pitch;
+                        int_pitch_ = DroneMath::clamp(int_pitch_ + ep * dt, -Attitude::INT_ATT_LIMIT, Attitude::INT_ATT_LIMIT);
+                        tau_p = Attitude::KP_ATT * ep + Attitude::KI_ATT * int_pitch_ - Attitude::KD_ATT * s.q;
+                        tau_y = Attitude::KP_YAW * DroneMath::normalize_angle(target_yaw_rad_ - s.yaw) - Attitude::KD_YAW * s.r;
+                    }
+                }
+                tau_r = DroneMath::clamp(tau_r, -Attitude::MAX_TAU_ROLL, Attitude::MAX_TAU_ROLL);
+                tau_p = DroneMath::clamp(tau_p, -Attitude::MAX_TAU_PITCH, Attitude::MAX_TAU_PITCH);
+                tau_y = DroneMath::clamp(tau_y, -Attitude::MAX_TAU_YAW, Attitude::MAX_TAU_YAW);
+                raw_speeds = mixer_.compute_motor_speeds(eff_thrust, tau_r, tau_p, tau_y, true);
+                for (auto& sp : raw_speeds) sp = std::max(Mixer::IDLE_MOTOR_ROT_VELOCITY, sp);
+            }
+
+            const float max_delta = Mixer::MAX_MOTOR_SLEW_RATE * dt;
+            for (size_t i = 0; i < 4; ++i) {
+                motor_speeds_[i] += DroneMath::clamp(raw_speeds[i] - motor_speeds_[i], -max_delta, max_delta);
+            }
+
+            if (step_i == substeps - 1) {
+                out.w0 = motor_speeds_[0]; out.w1 = motor_speeds_[1];
+                out.w2 = motor_speeds_[2]; out.w3 = motor_speeds_[3];
+                out.target_pitch_deg = (state_ == State::FLYING) ? pos_out.pitch_deg : 0.0f;
+                out.target_roll_deg  = (state_ == State::FLYING) ? pos_out.roll_deg : 0.0f;
+                out.status_flags = 0;
+                if (state_ != State::DISARMED) out.status_flags |= 1;
+                if (pos_out.is_braking) out.status_flags |= 2;
+                if (pos_out.is_hover) out.status_flags |= 4;
+                out.status_flags |= static_cast<uint8_t>((static_cast<uint8_t>(active_algo_) & 0x03) << 4);
+                out.checksum = compute_packet_checksum((uint8_t*)&out + 2, sizeof(ActuatorPacket) - 3);
+            }
+        }
+        return out;
+    }
+
+private:
+    enum class State { DISARMED, GROUND_IDLE, FLYING };
+    State state_{State::DISARMED};
+    ControlAlgoMode active_algo_{ALGO_ITSMC};
+    DroneControllers::MotorMixer mixer_;
+    DroneControllers::PositionController pos_ctrl_;
+    DroneControllers::AltitudeController alt_pid_;
+    DroneControl::ITSMCController itsmc_roll_, itsmc_pitch_, itsmc_yaw_;
+    DroneControl::ITSMCAltitudeController itsmc_alt_;
+    DroneControl::RLCriticPositionController rl_pos_ctrl_;
+    DroneControl::RLCriticAttitudeController rl_att_ctrl_;
+    std::array<float, 4> motor_speeds_{};
+    float target_alt_{0.15f};
+    float target_yaw_rad_{0.0f};
+    float int_roll_{0.0f}, int_pitch_{0.0f};
+    bool init_yaw_done_{false};
+};
+
 int main(int argc, char** argv) {
     // Khởi tạo hệ thống ghi file log
     init_logging();
     log_event("STARTUP", "Khởi động cầu nối Drone HITL (ESP32 <-> Gazebo Sim)");
 
     bool auto_mode_enabled = false;
+    bool figure8_autostart = false;
+    bool no_esp32 = false;
+    bool auto_exit = false;
+    bool is_iftsmc = false;
+    DroneControl::Figure8Config f8_cfg;
     ControlAlgoMode selected_algo = ALGO_ITSMC;
     std::string serial_port = "";
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--auto" || arg == "-a") {
             auto_mode_enabled = true;
+        } else if (arg == "--figure8" || arg == "--fig8" || arg == "-8") {
+            auto_mode_enabled = true;
+            figure8_autostart = true;
+        } else if (arg == "--laps" && i + 1 < argc) {
+            f8_cfg.num_laps = std::atoi(argv[++i]);
+        } else if (arg == "--f8-ax" && i + 1 < argc) {
+            f8_cfg.amp_x = std::stof(argv[++i]);
+        } else if (arg == "--f8-ay" && i + 1 < argc) {
+            f8_cfg.amp_y = std::stof(argv[++i]);
+        } else if (arg == "--f8-alt" && i + 1 < argc) {
+            f8_cfg.altitude = std::stof(argv[++i]);
+        } else if (arg == "--f8-period" && i + 1 < argc) {
+            f8_cfg.period_s = std::stof(argv[++i]);
+        } else if (arg == "--no-esp32") {
+            no_esp32 = true;
+        } else if (arg == "--auto-exit") {
+            auto_exit = true;
         } else if (arg == "--no-estimator" || arg == "--world-odom") {
             g_state_source = STATE_WORLD_ODOM;
         } else if (arg == "--raw-sensor") {
             g_state_source = STATE_RAW_SENSOR;
         } else if (arg == "--algo" && i + 1 < argc) {
-            selected_algo = parse_algo_arg(argv[++i]);
+            selected_algo = parse_algo_arg(argv[++i], is_iftsmc);
         } else if (arg.rfind("--algo=", 0) == 0) {
-            selected_algo = parse_algo_arg(arg.substr(7));
+            selected_algo = parse_algo_arg(arg.substr(7), is_iftsmc);
         } else if (arg.rfind("/dev/", 0) == 0) {
             serial_port = arg;
         } else if (serial_port.empty() && arg[0] != '-') {
@@ -716,8 +975,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cout << "[★] Thuật toán điều khiển ESP32 đã chọn: " << algo_mode_name(selected_algo) << std::endl;
-    log_event("ALGO_SELECT", std::string("Thuật toán ESP32: ") + algo_mode_name(selected_algo));
+    std::cout << "[★] Thuật toán điều khiển đã chọn: " << algo_mode_name(selected_algo, is_iftsmc)
+              << (no_esp32 ? " [PC SIL --no-esp32]" : " [ESP32 HITL]") << std::endl;
+    log_event("ALGO_SELECT", std::string("Thuật toán: ") + algo_mode_name(selected_algo, is_iftsmc));
 
     if (!serial_port.empty()) {
         int test_fd = open(serial_port.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
@@ -775,20 +1035,27 @@ int main(int argc, char** argv) {
     std::cout << "   • [SPACE] Phanh khẩn | [X] Thoát" << std::endl;
     std::cout << "============================================================\n" << std::endl;
 
-    // 1. Mở cổng Serial kết nối ESP32
-    int serial_fd = open_serial_port(serial_port);
-    if (serial_fd < 0) {
-        log_event("SERIAL", "LỖI: Không thể mở cổng Serial: " + serial_port);
-        std::cerr << "[!] KHÔNG THỂ MỞ CỔNG SERIAL: " << serial_port << std::endl;
-        std::cerr << "    Gợi ý:" << std::endl;
-        std::cerr << "    - Cắm ESP32 vào cổng USB máy tính." << std::endl;
-        std::cerr << "    - Nếu dùng WSL2, hãy dùng 'usbipd' để attach cổng USB vào WSL." << std::endl;
-        std::cerr << "    - Kiểm tra quyền truy cập: sudo chmod 666 " << serial_port << std::endl;
-        std::cerr << "    - Hoặc chạy với cú pháp: " << argv[0] << " /dev/ttyACM0 (hoặc cổng tương ứng)" << std::endl;
-        return -1;
+    // 1. Mở cổng Serial kết nối ESP32 (hoặc bỏ qua nếu chạy PC SIL --no-esp32)
+    int serial_fd = -1;
+    LocalFirmwareSim local_fw;
+    if (!no_esp32) {
+        serial_fd = open_serial_port(serial_port);
+        if (serial_fd < 0) {
+            log_event("SERIAL", "LỖI: Không thể mở cổng Serial: " + serial_port);
+            std::cerr << "[!] KHÔNG THỂ MỞ CỔNG SERIAL: " << serial_port << std::endl;
+            std::cerr << "    Gợi ý:" << std::endl;
+            std::cerr << "    - Cắm ESP32 vào cổng USB máy tính hoặc dùng cờ --no-esp32 để chạy mô phỏng trên PC." << std::endl;
+            std::cerr << "    - Nếu dùng WSL2, hãy dùng 'usbipd' để attach cổng USB vào WSL." << std::endl;
+            std::cerr << "    - Kiểm tra quyền truy cập: sudo chmod 666 " << serial_port << std::endl;
+            std::cerr << "    - Hoặc chạy với cú pháp: " << argv[0] << " /dev/ttyACM0 (hoặc cổng tương ứng)" << std::endl;
+            return -1;
+        }
+        log_event("SERIAL", "Mở thành công cổng Serial " + serial_port + " @ 921600 baud");
+        std::cout << "[✓] Đã mở thành công cổng Serial " << serial_port << " ở tốc độ 921600 baud!" << std::endl;
+    } else {
+        std::cout << "[✓] Chế độ --no-esp32: Chạy trực tiếp lõi điều khiển "
+                  << algo_mode_name(selected_algo, is_iftsmc) << " @ 200Hz trên PC!" << std::endl;
     }
-    log_event("SERIAL", "Mở thành công cổng Serial " + serial_port + " @ 921600 baud");
-    std::cout << "[✓] Đã mở thành công cổng Serial " << serial_port << " ở tốc độ 921600 baud!" << std::endl;
 
     // 2. Khởi tạo UDP Socket và Cầu nối Tay Cầm Xbox 360
     int udp_sock = create_udp_receiver_socket(9099);
@@ -801,13 +1068,15 @@ int main(int argc, char** argv) {
         std::cerr << "[!] Cảnh báo: Không thể mở socket UDP 9099 cho tay cầm!" << std::endl;
     }
 
-    // Tự động khởi chạy cầu nối Xbox Windows bridge nếu có
-    std::string bridge_exe = find_xbox_bridge_exe();
-    if (!bridge_exe.empty()) {
-        launch_xbox_bridge_windows(bridge_exe, wsl_ip);
-    } else {
-        log_event("BRIDGE_LAUNCH", "Không tìm thấy file XboxBridge.exe trong các thư mục định sẵn");
-        std::cout << "[ℹ] Chờ nhận tín hiệu tay cầm qua cổng UDP 9099..." << std::endl;
+    // Tự động khởi chạy cầu nối Xbox Windows bridge nếu có (bỏ qua khi chạy --auto-exit không tương tác)
+    if (!auto_exit) {
+        std::string bridge_exe = find_xbox_bridge_exe();
+        if (!bridge_exe.empty()) {
+            launch_xbox_bridge_windows(bridge_exe, wsl_ip);
+        } else {
+            log_event("BRIDGE_LAUNCH", "Không tìm thấy file XboxBridge.exe trong các thư mục định sẵn");
+            std::cout << "[ℹ] Chờ nhận tín hiệu tay cầm qua cổng UDP 9099..." << std::endl;
+        }
     }
 
     // 3. Khởi tạo Gazebo Transport IPC
@@ -1417,6 +1686,18 @@ int main(int argc, char** argv) {
                     log_event("KEYBOARD", "Phím X -> YÊU CẦU THOÁT");
                     running = false;
                     break;
+                case '8': {
+                    auto_mode_enabled = true;
+                    g_mavlink_bridge.set_auto_allowed(true);
+                    float sx, sy, sz, syaw;
+                    {
+                        std::lock_guard<std::mutex> lock(g_odom_mutex);
+                        sx = g_pos_x; sy = g_pos_y; sz = g_pos_z; syaw = g_yaw;
+                    }
+                    waypoint_nav.start_figure8(sx, sy, sz, syaw, f8_cfg);
+                    send_camera_follow();
+                    break;
+                }
             }
         }
 
@@ -1492,6 +1773,16 @@ int main(int argc, char** argv) {
         // 2c. Nếu KHÔNG chạy cờ --auto, luôn giữ ở MANUAL và chặn can thiệp tự động
         if (!auto_mode_enabled && waypoint_nav.is_auto_active()) {
             waypoint_nav.cancel_auto_mode("Manual Mode Enforced");
+        }
+
+        // 2c-bis. Tự động khởi phát quỹ đạo số 8 nếu truyền cờ --figure8
+        static bool s_fig8_started = false;
+        if (figure8_autostart && !s_fig8_started && g_odom_connected) {
+            double wait_s = std::chrono::duration<double>(now - loop_start).count();
+            if (wait_s >= 0.6) {
+                s_fig8_started = true;
+                waypoint_nav.start_figure8(send_pkt.x, send_pkt.y, send_pkt.z, send_pkt.yaw, f8_cfg);
+            }
         }
 
         // 2d. Xử lý điều khiển khi ở chế độ TỰ ĐỘNG (--auto):
@@ -1609,14 +1900,18 @@ int main(int argc, char** argv) {
                         std::string plot_cmd = "python3 scripts/plot_trajectory.py \"" + traj_logger.get_latest_log_path() + "\" > /dev/null 2>&1 &";
                         int ret = system(plot_cmd.c_str());
                         (void)ret;
+                        if (auto_exit) {
+                            running = false;
+                        }
                     }
                 } else {
                     s_hold_time_s = 0.0f;
                 }
             } else if (is_armed && send_pkt.z >= 0.5f && !s_traj_session_done) {
-                // Tự động khởi tạo file log ngay khi drone rời mặt đất (riêng thư mục theo thuật toán)
-                std::string traj_dir = "logs/" + algo_log_subdir(selected_algo) + "/trajectory";
-                traj_logger.start(traj_dir, "traj");
+                // Tự động khởi tạo file log ngay khi drone rời mặt đất (tách riêng thư mục figure8 / trajectory)
+                bool is_fig8 = (waypoint_nav.get_nav_mode() == DroneControl::NavMode::FIGURE8);
+                std::string traj_dir = "logs/" + algo_log_subdir(selected_algo, is_iftsmc) + (is_fig8 ? "/figure8" : "/trajectory");
+                traj_logger.start(traj_dir, is_fig8 ? "fig8" : "traj");
                 traj_start_time = now;
             }
         } else {
@@ -1652,69 +1947,72 @@ int main(int argc, char** argv) {
 
         send_pkt.checksum = compute_packet_checksum((uint8_t*)&send_pkt + 2, sizeof(send_pkt) - 3);
 
-        ssize_t w_ret = write(serial_fd, (uint8_t*)&send_pkt, sizeof(send_pkt));
-        if (w_ret > 0) tx_packets++;
+        static ControlAlgoMode esp_active_algo = selected_algo;
+        auto apply_actuator_packet = [&](const ActuatorPacket& in_pkt) {
+            if (flip_phase == PHASE_IDLE) {
+                gz::msgs::Actuators motor_msg;
+                motor_msg.add_velocity(in_pkt.w0);
+                motor_msg.add_velocity(in_pkt.w1);
+                motor_msg.add_velocity(in_pkt.w2);
+                motor_msg.add_velocity(in_pkt.w3);
+                motor_pub.Publish(motor_msg);
+                motor_pub_alt.Publish(motor_msg);
+                last_motor_w0 = in_pkt.w0;
+                last_motor_w1 = in_pkt.w1;
+                last_motor_w2 = in_pkt.w2;
+                last_motor_w3 = in_pkt.w3;
 
-        static bool warned_no_rx = false;
-        if (!warned_no_rx && tx_packets >= 200 && rx_packets == 0) {
-            warned_no_rx = true;
-            std::cout << "\n[⚠ CẢNH BÁO] Đã gửi 200 gói tin (69 bytes) nhưng chưa thấy ESP32 phản hồi! "
-                      << "Nếu chưa nạp code mới, hãy nạp firmware_esp32/firmware_esp32.ino lên ESP32 1 lần nhé."
-                      << std::endl;
-        }
+                g_vehicle_state.motor_speed_0.store(last_motor_w0);
+                g_vehicle_state.motor_speed_1.store(last_motor_w1);
+                g_vehicle_state.motor_speed_2.store(last_motor_w2);
+                g_vehicle_state.motor_speed_3.store(last_motor_w3);
+                g_vehicle_state.is_armed.store(is_armed);
+            }
+            rx_packets++;
+            last_esp_pitch = in_pkt.target_pitch_deg;
+            last_esp_roll  = in_pkt.target_roll_deg;
+            esp_active_algo = static_cast<ControlAlgoMode>((in_pkt.status_flags >> 4) & 0x03);
+        };
 
-        // 4. Đọc toàn bộ phản hồi ActuatorPacket từ ESP32 có trong bộ đệm Serial
-        uint8_t read_buf[256];
-        int bytes_read = 0;
-        while ((bytes_read = read(serial_fd, read_buf, sizeof(read_buf))) > 0) {
-            rx_buffer.insert(rx_buffer.end(), read_buf, read_buf + bytes_read);
-        }
+        if (no_esp32) {
+            tx_packets++;
+            ActuatorPacket local_pkt = local_fw.step(send_pkt, 0.010f);
+            apply_actuator_packet(local_pkt);
+        } else {
+            ssize_t w_ret = write(serial_fd, (uint8_t*)&send_pkt, sizeof(send_pkt));
+            if (w_ret > 0) tx_packets++;
 
-        static float last_motor_w0 = 0.0f;
-        static ControlAlgoMode esp_active_algo = ALGO_ITSMC;
-        // Tìm và giải mã gói tin ActuatorPacket (28 bytes)
-        while (rx_buffer.size() >= sizeof(ActuatorPacket)) {
-            if (rx_buffer[0] == 0x55 && rx_buffer[1] == 0xAA) {
-                ActuatorPacket in_pkt;
-                memcpy(&in_pkt, rx_buffer.data(), sizeof(ActuatorPacket));
+            static bool warned_no_rx = false;
+            if (!warned_no_rx && tx_packets >= 200 && rx_packets == 0) {
+                warned_no_rx = true;
+                std::cout << "\n[⚠ CẢNH BÁO] Đã gửi 200 gói tin (69 bytes) nhưng chưa thấy ESP32 phản hồi! "
+                          << "Nếu chưa nạp code mới, hãy nạp firmware_esp32/firmware_esp32.ino lên ESP32 1 lần nhé."
+                          << std::endl;
+            }
 
-                uint8_t cs = compute_packet_checksum((uint8_t*)&in_pkt + 2, sizeof(ActuatorPacket) - 3);
-                if (cs == in_pkt.checksum) {
-                    // Khi không ở trong cú lộn: Bơm lệnh motor từ ESP32 sang Gazebo Sim
-                    if (flip_phase == PHASE_IDLE) {
-                        gz::msgs::Actuators motor_msg;
-                        motor_msg.add_velocity(in_pkt.w0);
-                        motor_msg.add_velocity(in_pkt.w1);
-                        motor_msg.add_velocity(in_pkt.w2);
-                        motor_msg.add_velocity(in_pkt.w3);
-                        motor_pub.Publish(motor_msg);
-                        motor_pub_alt.Publish(motor_msg);
-                        last_motor_w0 = in_pkt.w0;
-                        last_motor_w1 = in_pkt.w1;
-                        last_motor_w2 = in_pkt.w2;
-                        last_motor_w3 = in_pkt.w3;
+            // 4. Đọc toàn bộ phản hồi ActuatorPacket từ ESP32 có trong bộ đệm Serial
+            uint8_t read_buf[256];
+            int bytes_read = 0;
+            while ((bytes_read = read(serial_fd, read_buf, sizeof(read_buf))) > 0) {
+                rx_buffer.insert(rx_buffer.end(), read_buf, read_buf + bytes_read);
+            }
 
-                        // Đồng bộ trạng thái động cơ cho MAVLink Telemetry
-                        g_vehicle_state.motor_speed_0.store(last_motor_w0);
-                        g_vehicle_state.motor_speed_1.store(last_motor_w1);
-                        g_vehicle_state.motor_speed_2.store(last_motor_w2);
-                        g_vehicle_state.motor_speed_3.store(last_motor_w3);
-                        g_vehicle_state.is_armed.store(is_armed);
+            // Tìm và giải mã gói tin ActuatorPacket (28 bytes)
+            while (rx_buffer.size() >= sizeof(ActuatorPacket)) {
+                if (rx_buffer[0] == 0x55 && rx_buffer[1] == 0xAA) {
+                    ActuatorPacket in_pkt;
+                    memcpy(&in_pkt, rx_buffer.data(), sizeof(ActuatorPacket));
+
+                    uint8_t cs = compute_packet_checksum((uint8_t*)&in_pkt + 2, sizeof(ActuatorPacket) - 3);
+                    if (cs == in_pkt.checksum) {
+                        apply_actuator_packet(in_pkt);
+                        rx_buffer.erase(rx_buffer.begin(), rx_buffer.begin() + sizeof(ActuatorPacket));
+                    } else {
+                        rx_buffer.erase(rx_buffer.begin());
                     }
-
-                    rx_packets++;
-                    last_esp_pitch = in_pkt.target_pitch_deg;
-                    last_esp_roll  = in_pkt.target_roll_deg;
-                    esp_active_algo = static_cast<ControlAlgoMode>((in_pkt.status_flags >> 4) & 0x03);
-
-                    // Xóa gói đã xử lý khỏi buffer
-                    rx_buffer.erase(rx_buffer.begin(), rx_buffer.begin() + sizeof(ActuatorPacket));
                 } else {
-                    // Checksum sai, dịch 1 byte để tìm lại đồng bộ
                     rx_buffer.erase(rx_buffer.begin());
                 }
-            } else {
-                rx_buffer.erase(rx_buffer.begin());
             }
         }
 
@@ -1896,6 +2194,11 @@ int main(int argc, char** argv) {
                              std::to_string(waypoint_nav.get_waypoint_count()) + ")";
             } else if (waypoint_nav.get_nav_mode() == DroneControl::NavMode::AUTO_LAND) {
                 status_str = "🛬 AUTO LAND";
+            } else if (waypoint_nav.get_nav_mode() == DroneControl::NavMode::FIGURE8) {
+                status_str = "∞ FIGURE-8 (Vòng " + std::to_string(waypoint_nav.get_figure8_lap()) + "/" +
+                             std::to_string(waypoint_nav.get_figure8_total_laps()) + ")";
+            } else if (waypoint_nav.get_nav_mode() == DroneControl::NavMode::HOLD) {
+                status_str = "⚓ ACTIVE HOLD";
             }
         } else if (last_motor_w0 < 300.0f) {
             status_str = "ARMED: QUAY TẠI CHỖ (Đẩy cần Z để bay)";
@@ -1921,7 +2224,7 @@ int main(int argc, char** argv) {
                 g_pos_z, g_vz, g_vx, g_vy,
                 last_motor_w0, last_motor_w1, last_motor_w2, last_motor_w3,
                 DroneMath::rad2deg(g_p), DroneMath::rad2deg(g_q), DroneMath::rad2deg(g_r),
-                is_armed ? 1 : 0, req_land ? 1 : 0, algo_mode_name(esp_active_algo), status_str.c_str(), tx_packets, rx_packets);
+                is_armed ? 1 : 0, req_land ? 1 : 0, algo_mode_name(esp_active_algo, is_iftsmc), status_str.c_str(), tx_packets, rx_packets);
             if (n > 0 && n < (int)sizeof(json_buf)) {
                 sendto(osc_sock, json_buf, n, 0, (struct sockaddr*)&osc_addr, sizeof(osc_addr));
             }
@@ -1943,7 +2246,7 @@ int main(int argc, char** argv) {
             std::string qgc_status = g_mavlink_bridge.is_qgc_connected() ? "📡 QGC: ON" : "📡 QGC: Chờ";
 
             std::cout << "\r[⚡ HITL-ESP32] "
-                      << "Algo: " << algo_mode_name(esp_active_algo) << " | "
+                      << "Algo: " << algo_mode_name(esp_active_algo, is_iftsmc) << " | "
                       << pad_status << " | "
                       << qgc_status << " | "
                       << "Alt: " << std::fixed << std::setprecision(2) << g_pos_z << "m | "
@@ -1977,10 +2280,12 @@ int main(int argc, char** argv) {
     motor_pub.Publish(stop_msg);
     motor_pub_alt.Publish(stop_msg);
 
-    close(serial_fd);
+    if (serial_fd >= 0) close(serial_fd);
     if (udp_sock >= 0) close(udp_sock);
     if (osc_sock >= 0) close(osc_sock);
-    system("powershell.exe -NoProfile -Command \"Stop-Process -Name 'XboxBridge' -ErrorAction SilentlyContinue\" 2>/dev/null || pkill -f xbox_controller_bridge.exe 2>/dev/null || true");
+    if (!auto_exit) {
+        system("powershell.exe -NoProfile -Command \"Stop-Process -Name 'XboxBridge' -ErrorAction SilentlyContinue\" 2>/dev/null || pkill -f xbox_controller_bridge.exe 2>/dev/null || true");
+    }
 
     log_event("SHUTDOWN", "Dừng cầu nối HITL an toàn.");
     if (g_log_file.is_open()) {

@@ -210,6 +210,44 @@ void WaypointNavigator::start_auto_land() {
     if (status_cb_) status_cb_("Auto-Landing engaged", 6);
 }
 
+void WaypointNavigator::start_figure8(float start_x, float start_y, float start_z, float start_yaw,
+                                      const Figure8Config& cfg) {
+    std::function<void(const std::string&, uint8_t)> stat_cb = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(mission_mutex_);
+        f8_cfg_ = cfg;
+        f8_cfg_.altitude = std::clamp(f8_cfg_.altitude, 1.8f, 9.5f);
+        f8_cfg_.period_s = std::max(8.0f, f8_cfg_.period_s);
+        f8_cfg_.ramp_s   = std::max(0.5f, f8_cfg_.ramp_s);
+
+        f8_origin_x_   = start_x;
+        f8_origin_y_   = start_y;
+        f8_origin_z_   = start_z;
+        f8_origin_yaw_ = start_yaw;
+
+        f8_takeoff_done_ = (start_z >= f8_cfg_.altitude - 0.5f);
+        f8_takeoff_t_    = 0.0f;
+        f8_loop_t_       = 0.0f;
+        f8_phase_        = 0.0f;
+        f8_current_lap_  = 1;
+
+        virtual_target_yaw_      = start_yaw;
+        virtual_yaw_initialized_ = true;
+        is_holding_at_wp_        = false;
+        hold_timer_              = 0.0f;
+        segment_started_         = false;
+        in_corner_blend_         = false;
+
+        nav_mode_ = NavMode::FIGURE8;
+        stat_cb = status_cb_;
+    }
+
+    std::cout << "[Navigator] [∞ FIGURE-8] Bắt đầu quỹ đạo số 8 (Ax=" << f8_cfg_.amp_x
+              << "m, Ay=" << f8_cfg_.amp_y << "m, Z=" << f8_cfg_.altitude
+              << "m, T=" << f8_cfg_.period_s << "s, Laps=" << f8_cfg_.num_laps << ")..." << std::endl;
+    if (stat_cb) stat_cb("Starting Figure-8 Trajectory", 6);
+}
+
 void WaypointNavigator::cancel_auto_mode(const std::string& reason) {
     bool was_active = false;
     {
@@ -295,6 +333,135 @@ NavCommand WaypointNavigator::update(float cur_x, float cur_y, float cur_z, floa
         cmd.is_alt_active = true;
         cmd.cmd_alt_vel = -0.65f;
         cmd.status_text = "AUTO LANDING...";
+        return cmd;
+    }
+
+    if (nav_mode_ == NavMode::FIGURE8) {
+        std::lock_guard<std::recursive_mutex> lock(mission_mutex_);
+        const float cy = std::cos(cur_yaw);
+        const float sy = std::sin(cur_yaw);
+
+        if (!f8_takeoff_done_) {
+            f8_takeoff_t_ += real_dt;
+            float dz = f8_cfg_.altitude - cur_z;
+            cmd.cmd_alt_vel = std::clamp(1.1f * dz, -max_descent_speed_, max_climb_speed_);
+            cmd.is_alt_active = true;
+
+            if (cur_z > 1.2f) {
+                float vx_w = std::clamp(0.85f * (f8_origin_x_ - cur_x), -0.8f, 0.8f);
+                float vy_w = std::clamp(0.85f * (f8_origin_y_ - cur_y), -0.8f, 0.8f);
+                cmd.cmd_vx =  cy * vx_w + sy * vy_w;
+                cmd.cmd_vy = -sy * vx_w + cy * vy_w;
+                cmd.is_driving_x = (std::abs(f8_origin_x_ - cur_x) > 0.08f);
+                cmd.is_driving_y = (std::abs(f8_origin_y_ - cur_y) > 0.08f);
+            } else {
+                cmd.cmd_vx = 0.0f;
+                cmd.cmd_vy = 0.0f;
+                cmd.is_driving_x = false;
+                cmd.is_driving_y = false;
+            }
+            cmd.cmd_yaw_rate = 0.0f;
+            cmd.is_yaw_active = false;
+            cmd.has_target = true;
+            cmd.target_x = f8_origin_x_;
+            cmd.target_y = f8_origin_y_;
+            cmd.target_z = f8_cfg_.altitude;
+            cmd.target_yaw_rad = f8_origin_yaw_;
+            cmd.target_wp_seq = 0;
+            cmd.status_text = "FIGURE-8 TAKEOFF...";
+
+            if ((cur_z >= f8_cfg_.altitude - 0.35f && std::abs(cur_vz) < 0.6f && f8_takeoff_t_ >= 3.5f) ||
+                f8_takeoff_t_ >= 8.0f) {
+                f8_takeoff_done_ = true;
+                f8_loop_t_ = 0.0f;
+                f8_phase_ = 0.0f;
+                f8_current_lap_ = 1;
+                std::cout << "\n[Navigator] [∞ FIGURE-8] Đạt độ cao " << cur_z
+                          << "m -> Bắt đầu bám quỹ đạo số 8!" << std::endl;
+            }
+            return cmd;
+        }
+
+        const float two_pi = 2.0f * static_cast<float>(M_PI);
+        const float lap_phase = 4.0f * static_cast<float>(M_PI); // 2 vòng tròn tiếp tuyến tại gốc (tổng 4pi)
+        const float omega_nom = lap_phase / std::max(12.0f, f8_cfg_.period_s);
+        float omega_eff = (f8_loop_t_ < f8_cfg_.ramp_s)
+                              ? omega_nom * 0.5f * (1.0f - std::cos(static_cast<float>(M_PI) * f8_loop_t_ / f8_cfg_.ramp_s))
+                              : omega_nom;
+
+        if (f8_cfg_.num_laps > 0) {
+            float total_phase = lap_phase * static_cast<float>(f8_cfg_.num_laps);
+            float rem = total_phase - f8_phase_;
+            if (rem <= 0.0f) {
+                hold_target_x_ = f8_origin_x_;
+                hold_target_y_ = f8_origin_y_;
+                hold_target_z_ = f8_cfg_.altitude;
+                nav_mode_ = NavMode::HOLD;
+                std::cout << "\n[Navigator] [✓ HOÀN THÀNH] Quỹ đạo số 8 hoàn tất "
+                          << f8_cfg_.num_laps << " vòng! Chuyển sang ACTIVE HOLD tại tâm." << std::endl;
+                if (status_cb_) status_cb_("Figure-8 Completed! Holding position", 6);
+                cmd.has_target = true;
+                cmd.target_x = hold_target_x_;
+                cmd.target_y = hold_target_y_;
+                cmd.target_z = hold_target_z_;
+                cmd.target_yaw_rad = f8_origin_yaw_;
+                cmd.status_text = "FIGURE-8 COMPLETE (HOLD)";
+                return cmd;
+            }
+            if (rem < 0.50f) {
+                omega_eff = omega_nom * (0.20f + 0.80f * (rem / 0.50f));
+            }
+        }
+
+        f8_phase_ += omega_eff * real_dt;
+        f8_loop_t_ += real_dt;
+        f8_current_lap_ = 1 + static_cast<int>(f8_phase_ / lap_phase);
+        if (f8_cfg_.num_laps > 0 && f8_current_lap_ > f8_cfg_.num_laps) {
+            f8_current_lap_ = f8_cfg_.num_laps;
+        }
+
+        // Quỹ đạo 2 vòng tròn tiếp tuyến liên tục C1 (hình số 8 tròn chuẩn):
+        //   - Vòng trên [0, 2pi):  tâm (x0 + Ax, y0), chạy +X rồi vòng sang +Y/-Y quay về gốc với vy_ff = +Ay*omega
+        //   - Vòng dưới [2pi, 4pi): tâm (x0 - Ax, y0), tiếp nối trơn cùng tiếp tuyến tại gốc (x0, y0)
+        const float phi_mod = std::fmod(f8_phase_, lap_phase);
+        float x_d, y_d, vx_ff, vy_ff;
+        if (phi_mod < two_pi) {
+            x_d   = f8_origin_x_ + f8_cfg_.amp_x * (1.0f - std::cos(phi_mod));
+            y_d   = f8_origin_y_ + f8_cfg_.amp_y * std::sin(phi_mod);
+            vx_ff =  f8_cfg_.amp_x * std::sin(phi_mod) * omega_eff;
+            vy_ff =  f8_cfg_.amp_y * std::cos(phi_mod) * omega_eff;
+        } else {
+            const float psi = phi_mod - two_pi;
+            x_d   = f8_origin_x_ - f8_cfg_.amp_x * (1.0f - std::cos(psi));
+            y_d   = f8_origin_y_ + f8_cfg_.amp_y * std::sin(psi);
+            vx_ff = -f8_cfg_.amp_x * std::sin(psi) * omega_eff;
+            vy_ff =  f8_cfg_.amp_y * std::cos(psi) * omega_eff;
+        }
+        const float z_d = f8_cfg_.altitude;
+
+        const float vx_w = std::clamp(vx_ff + 1.45f * (x_d - cur_x), -3.5f, 3.5f);
+        const float vy_w = std::clamp(vy_ff + 1.45f * (y_d - cur_y), -3.5f, 3.5f);
+
+        cmd.cmd_vx =  cy * vx_w + sy * vy_w;
+        cmd.cmd_vy = -sy * vx_w + cy * vy_w;
+        cmd.is_driving_x = true;
+        cmd.is_driving_y = true;
+
+        float dz = z_d - cur_z;
+        cmd.cmd_alt_vel = std::clamp(0.95f * dz, -max_descent_speed_, max_climb_speed_);
+        cmd.is_alt_active = (std::abs(dz) > 0.06f);
+
+        float err_yaw = normalize_angle(f8_origin_yaw_ - cur_yaw);
+        cmd.cmd_yaw_rate = (std::abs(err_yaw) > 0.02f) ? std::clamp(1.2f * err_yaw, -0.8f, 0.8f) : 0.0f;
+        cmd.is_yaw_active = (std::abs(cmd.cmd_yaw_rate) > 0.01f);
+
+        cmd.has_target = true;
+        cmd.target_x = x_d;
+        cmd.target_y = y_d;
+        cmd.target_z = z_d;
+        cmd.target_yaw_rad = f8_origin_yaw_;
+        cmd.target_wp_seq = static_cast<uint16_t>(f8_current_lap_);
+        cmd.status_text = "FIGURE-8 LAP " + std::to_string(f8_current_lap_) + "/" + std::to_string(f8_cfg_.num_laps);
         return cmd;
     }
 

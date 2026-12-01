@@ -22,8 +22,11 @@ CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
 
 # Kiểm tra tham số dòng lệnh chế độ tự động (--auto hoặc -a) và thuật toán (--algo)
 AUTO_FLAG=""
+FIGURE8_FLAG=""
+LAPS_FLAG=""
 ESTIMATOR_FLAG=""
 FORMATION_MODE=false
+SWARM50_MODE=false
 NO_ESP32_FLAG=""
 ALGO_ARG=""
 CLI_ESP_PORT=""
@@ -36,9 +39,23 @@ while [ $# -gt 0 ]; do
         --auto|-a)
             AUTO_FLAG="--auto"
             ;;
+        --figure8|--fig8|-8)
+            FIGURE8_FLAG="--figure8"
+            AUTO_FLAG="--auto"
+            ;;
+        --laps)
+            if [ -n "$2" ]; then
+                LAPS_FLAG="--laps $2"
+                shift
+            fi
+            ;;
         --formation|-f)
             FORMATION_MODE=true
             ALGO_ARG="formation"
+            ;;
+        --swarm50|-s50)
+            SWARM50_MODE=true
+            ALGO_ARG="swarm50"
             ;;
         --no-esp32)
             NO_ESP32_FLAG="--no-esp32"
@@ -106,6 +123,7 @@ cleanup() {
     pkill -f xbox_controller_bridge.exe 2>/dev/null || true
     pkill -9 -f 06_hitl_esp32_bridge 2>/dev/null || true
     pkill -9 -f 07_hitl_formation_bridge 2>/dev/null || true
+    pkill -9 -f 08_hitl_swarm50_bridge 2>/dev/null || true
     # Giải phóng cưỡng bức mọi tiến trình đang giữ cổng Serial để kernel trả về ttyUSB0
     fuser -k /dev/ttyUSB* /dev/ttyACM* 2>/dev/null || true
     powershell.exe -NoProfile -Command "Stop-Process -Name 'XboxBridge' -ErrorAction SilentlyContinue; Stop-Process -Name 'xbox_controller_bridge' -ErrorAction SilentlyContinue" 2>/dev/null || true
@@ -133,24 +151,34 @@ if [ -z "$ALGO_ARG" ]; then
     echo -e "${BOLD}╔══════════════════════════════════════════════════════════════╗${NC}"
     echo -e "${BOLD}║          CHỌN THUẬT TOÁN ĐIỀU KHIỂN TRÊN ESP32              ║${NC}"
     echo -e "${BOLD}╠══════════════════════════════════════════════════════════════╣${NC}"
-    echo -e "║  ${CYAN}1.${NC} ITSMC (Integral Terminal Sliding Mode Control)          ║"
+    echo -e "║  ${CYAN}1.${NC} IFTSMC / ITSMC (Integral Fast Terminal Sliding Mode)  ║"
     echo -e "║  ${CYAN}2.${NC} RL Critic-Only + ESO (Học tăng cường trực tuyến)        ║"
     echo -e "║  ${CYAN}3.${NC} PID (Bộ điều khiển PID cổ điển)                        ║"
     echo -e "║  ${CYAN}4.${NC} 4-Drone Distributed Formation (Consensus + SMC + HGO)   ║"
+    echo -e "║  ${CYAN}5.${NC} 50-Drone Light Show (Kim cương / Ngôi sao / Con rồng)   ║"
     echo -e "${BOLD}╚══════════════════════════════════════════════════════════════╝${NC}"
     while true; do
-        read -r -p "Nhập lựa chọn [1-4] (Mặc định 1): " ALGO_CHOICE
+        read -r -p "Nhập lựa chọn [1-5] (Mặc định 1): " ALGO_CHOICE
         case "$ALGO_CHOICE" in
-            ""|"1") ALGO_ARG="itsmc"; break ;;
-            "2")    ALGO_ARG="rl";    break ;;
-            "3")    ALGO_ARG="pid";   break ;;
+            ""|"1") ALGO_ARG="iftsmc"; break ;;
+            "2")    ALGO_ARG="rl";     break ;;
+            "3")    ALGO_ARG="pid";    break ;;
             "4")    ALGO_ARG="formation"; FORMATION_MODE=true; break ;;
-            *)      echo -e "${RED}[!] Lựa chọn không hợp lệ. Vui lòng nhập 1, 2, 3 hoặc 4.${NC}" ;;
+            "5")    ALGO_ARG="swarm50";   SWARM50_MODE=true;   break ;;
+            *)      echo -e "${RED}[!] Lựa chọn không hợp lệ. Vui lòng nhập 1, 2, 3, 4 hoặc 5.${NC}" ;;
         esac
     done
 fi
 
 case "$ALGO_ARG" in
+    swarm50|SWARM50|5|dragon|lightshow)
+        SWARM50_MODE=true
+        FORMATION_MODE=false
+        ALGO_ARG="itsmc"
+        ALGO_LABEL="50-Drone Light Show (Kim cương / Ngôi sao / Rồng 3D + ESP32)"
+        BRIDGE_BIN="$PROJECT_DIR/bin/08_hitl_swarm50_bridge"
+        WORLD_SDF="$PROJECT_DIR/simulation/worlds/drone_swarm50_world.sdf"
+        ;;
     formation|FORMATION|4|swarm)
         FORMATION_MODE=true
         ALGO_ARG="itsmc"
@@ -165,6 +193,10 @@ case "$ALGO_ARG" in
     pid|PID|3)
         ALGO_ARG="pid"
         ALGO_LABEL="PID (Classical PID Controller)"
+        ;;
+    iftsmc|IFTSMC)
+        ALGO_ARG="iftsmc"
+        ALGO_LABEL="IFTSMC (Integral Fast Terminal Sliding Mode Control)"
         ;;
     *)
         ALGO_ARG="itsmc"
@@ -342,7 +374,9 @@ for p in ports:
 " 2>/dev/null
 }
 
-if [ -z "$ESP_PORT" ]; then
+if [ -n "$NO_ESP32_FLAG" ]; then
+    echo -e "${GREEN}[✓] Chế độ --no-esp32: Bỏ qua kết nối Serial ESP32, chạy mô phỏng điều khiển trực tiếp trên PC!${NC}"
+elif [ -z "$ESP_PORT" ]; then
     for i in {1..12}; do
         ESP_PORT=$(find_live_esp_port)
         [ -n "$ESP_PORT" ] && break
@@ -350,7 +384,9 @@ if [ -z "$ESP_PORT" ]; then
     done
 fi
 
-if [ -n "$ESP_PORT" ]; then
+if [ -n "$NO_ESP32_FLAG" ]; then
+    ESP_PORT=""
+elif [ -n "$ESP_PORT" ]; then
     sudo chmod 666 "$ESP_PORT" 2>/dev/null || true
     if [ "$ESP_PORT" != "/dev/ttyUSB0" ] && [ ! -e "/dev/ttyUSB0" ]; then
         sudo ln -sf "$ESP_PORT" /dev/ttyUSB0 2>/dev/null || true
@@ -469,7 +505,7 @@ done
 echo -e "${GREEN}[✓] Gazebo đã sẵn sàng!${NC}"
 
 # Tự động kích hoạt Camera bám theo Drone (góc nhìn thứ 3 - Follow Mode ở chế độ 1 drone)
-if [ "$FORMATION_MODE" != true ]; then
+if [ "$FORMATION_MODE" != true ] && [ "$SWARM50_MODE" != true ]; then
     (
         for i in $(seq 1 20); do
             sleep 1
@@ -518,7 +554,11 @@ elif command -v qgroundcontrol &>/dev/null; then
 fi
 
 # Đồng bộ binary HITL Bridge mới nhất nếu có trong build/
-if [ "$FORMATION_MODE" = true ]; then
+if [ "$SWARM50_MODE" = true ]; then
+    if [ -f "$PROJECT_DIR/build/08_hitl_swarm50_bridge" ]; then
+        cp -u "$PROJECT_DIR/build/08_hitl_swarm50_bridge" "$BRIDGE_BIN" 2>/dev/null || true
+    fi
+elif [ "$FORMATION_MODE" = true ]; then
     if [ -f "$PROJECT_DIR/build/07_hitl_formation_bridge" ]; then
         cp -u "$PROJECT_DIR/build/07_hitl_formation_bridge" "$BRIDGE_BIN" 2>/dev/null || true
     fi
@@ -547,7 +587,15 @@ echo -e "${BOLD}  📊 TRẠM ĐO SÓNG & ĐIỀU KHIỂN:${NC}"
 echo -e "    ${GREEN}✓ Web Oscilloscope:${NC} http://localhost:8088"
 echo -e "    ${GREEN}✓ QGroundControl:${NC}   Kết nối tự động qua UDP 14550"
 echo -e "${CYAN}────────────────────────────────────────────────────────────${NC}"
-if [ "$FORMATION_MODE" = true ]; then
+if [ "$SWARM50_MODE" = true ]; then
+    echo -e "${BOLD}  🐉 ĐIỀU KHIỂN LIGHT SHOW 50 DRONE:${NC}"
+    echo -e "    • ${GREEN}${BOLD}Phím [1]${NC} : Kim cương 3D (Diamond)"
+    echo -e "    • ${GREEN}${BOLD}Phím [2]${NC} : Ngôi sao 5 cánh (Star)"
+    echo -e "    • ${GREEN}${BOLD}Phím [3]${NC} : Con rồng 3D uốn lượn (Dragon)"
+    echo -e "    • ${GREEN}${BOLD}Phím [4]${NC} : Vòng tròn Thiên hà (Galaxy Ring)"
+    echo -e "    • ${CYAN}${BOLD}Phím [p]${NC} : Tạm dừng / Tiếp tục chuyển động xoay & uốn lượn"
+    echo -e "    • ${YELLOW}${BOLD}Phím [0]${NC} : Hạ cánh cả 50 Drone về bãi (STANDBY)"
+elif [ "$FORMATION_MODE" = true ]; then
     echo -e "${BOLD}  🛸 ĐIỀU KHIỂN ĐỘI HÌNH 4 DRONE:${NC}"
     echo -e "    • ${GREEN}${BOLD}Phím [1]${NC} : Cất cánh & xếp đội hình Kim cương (bay lên 5m)"
     echo -e "    • ${YELLOW}${BOLD}Phím [0]${NC} : Hạ cánh an toàn cả 4 Drone về Standby"
@@ -563,15 +611,16 @@ else
     echo -e "    • Phím A                     : Hạ cánh tự động (Auto-Land)"
     echo -e "    • Phím BACK / SPACE          : Phanh khẩn cấp / DISARM"
     echo -e "    • LB + Stick phải            : LỘN NHÀO 360° (ACRO FLIP)"
+    echo -e "    • Phím ${GREEN}${BOLD}[8]${NC}                   : Tự động bay Quỹ đạo Hình Số 8"
 fi
 echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 echo -e "${YELLOW}  Ctrl+C để tắt tất cả${NC}"
 echo ""
 
 # Chạy bridge với cờ chế độ & thuật toán đã chọn
-if [ "$FORMATION_MODE" = true ]; then
-    "$BRIDGE_BIN" "$ESP_PORT" $ESTIMATOR_FLAG $NO_ESP32_FLAG --algo "$ALGO_ARG"
+if [ "$SWARM50_MODE" = true ] || [ "$FORMATION_MODE" = true ]; then
+    "$BRIDGE_BIN" ${ESP_PORT:+"$ESP_PORT"} $ESTIMATOR_FLAG $NO_ESP32_FLAG --algo "$ALGO_ARG"
 else
-    "$BRIDGE_BIN" "$ESP_PORT" $AUTO_FLAG $ESTIMATOR_FLAG --algo "$ALGO_ARG"
+    "$BRIDGE_BIN" ${ESP_PORT:+"$ESP_PORT"} $AUTO_FLAG $FIGURE8_FLAG $LAPS_FLAG $ESTIMATOR_FLAG $NO_ESP32_FLAG --algo "$ALGO_ARG"
 fi
 cleanup

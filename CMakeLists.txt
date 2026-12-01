@@ -45,3 +45,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/experiments/07_hitl_formation_bridge.cpp"
     add_executable(07_hitl_formation_bridge experiments/07_hitl_formation_bridge.cpp)
     target_link_libraries(07_hitl_formation_bridge PRIVATE drone_lib)
 endif()
+
+# Light Show 50 Drone (Kim cương / Ngôi sao / Con rồng 3D + HITL)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/experiments/08_hitl_swarm50_bridge.cpp")
+    add_executable(08_hitl_swarm50_bridge experiments/08_hitl_swarm50_bridge.cpp)
+    target_link_libraries(08_hitl_swarm50_bridge PRIVATE drone_lib)
+endif()

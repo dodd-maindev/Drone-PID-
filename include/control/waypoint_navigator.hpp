@@ -34,7 +34,20 @@ enum class NavMode {
     GUIDED = 1,            // Chỉ điểm bay ngay (Click & Fly / Reposition)
     MISSION = 2,           // Bay tự động theo danh sách Waypoints
     AUTO_LAND = 3,         // Tự động hạ cánh
-    HOLD = 4               // Giữ vị trí tại chỗ chủ động sau khi hoàn thành nhiệm vụ (Chống trôi)
+    HOLD = 4,              // Giữ vị trí tại chỗ chủ động sau khi hoàn thành nhiệm vụ (Chống trôi)
+    FIGURE8 = 5            // Quỹ đạo số 8 giải tích (Lemniscate / Lissajous Figure-8)
+};
+
+/**
+ * @brief Tham số quỹ đạo bay hình số 8 tròn (2 vòng tròn tiếp tuyến liên tục C1)
+ */
+struct Figure8Config {
+    float amp_x{7.5f};     // Bán kính đường tròn trên/dưới trục Bắc-Nam (m) -> tổng cao 30m
+    float amp_y{7.5f};     // Bán kính theo trục Đông-Tây (m) -> tổng rộng 15m
+    float altitude{5.0f};  // Độ cao bay hành trình (m)
+    float period_s{36.0f}; // Chu kỳ 1 vòng số 8 đầy đủ (18s/vòng tròn, v ≈ 2.62 m/s)
+    int   num_laps{2};     // Số vòng lặp (<= 0: bay vô hạn tới khi hủy)
+    float ramp_s{2.5f};    // Thời gian tăng tốc mượt lúc vào quỹ đạo (s)
 };
 
 /**
@@ -90,8 +103,18 @@ public:
     // Kích hoạt các chế độ bay tự động
     void start_mission();
     void start_guided_reposition(float target_x, float target_y, float target_z, float yaw_deg = -1.0f);
+    void start_figure8(float start_x, float start_y, float start_z, float start_yaw,
+                       const Figure8Config& cfg = Figure8Config{});
     void start_auto_land();
     void cancel_auto_mode(const std::string& reason = "Manual Override");
+
+    int get_figure8_lap() const { return f8_current_lap_; }
+    int get_figure8_total_laps() const { return f8_cfg_.num_laps; }
+    float get_figure8_progress() const {
+        if (f8_cfg_.num_laps <= 0) return 0.0f;
+        float total = 4.0f * static_cast<float>(M_PI) * static_cast<float>(f8_cfg_.num_laps);
+        return (total > 1e-4f) ? std::min(1.0f, f8_phase_ / total) : 0.0f;
+    }
 
     // Vòng lặp cập nhật điều hướng chính (chạy ở tần số 100Hz)
     NavCommand update(float cur_x, float cur_y, float cur_z, float cur_yaw,
@@ -172,6 +195,18 @@ private:
     float hold_target_x_{0.0f};
     float hold_target_y_{0.0f};
     float hold_target_z_{3.5f};
+
+    // Trạng thái quỹ đạo bay hình số 8 giải tích (Figure-8)
+    Figure8Config f8_cfg_;
+    float f8_origin_x_{0.0f};
+    float f8_origin_y_{0.0f};
+    float f8_origin_z_{0.12f};
+    float f8_origin_yaw_{0.0f};
+    bool  f8_takeoff_done_{false};
+    float f8_takeoff_t_{0.0f};
+    float f8_loop_t_{0.0f};
+    float f8_phase_{0.0f};
+    int   f8_current_lap_{0};
 
     // Callbacks
     std::function<void(uint16_t)> reached_cb_{nullptr};

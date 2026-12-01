@@ -37,6 +37,7 @@
 #include <gz/msgs/magnetometer.pb.h>
 #include <gz/msgs/odometry.pb.h>
 #include <gz/msgs/actuators.pb.h>
+#include <gz/msgs/entity_wrench.pb.h>
 
 #include "comm/telemetry_packet.hpp"
 #include "comm/mavlink_bridge.hpp"
@@ -51,8 +52,8 @@ static void sigint_handler(int) { g_running = false; }
 struct TerminalRawGuard {
     bool active{false};
     struct termios orig{};
-    TerminalRawGuard() {
-        if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &orig) == 0) {
+    explicit TerminalRawGuard(bool enable = true) {
+        if (enable && isatty(STDIN_FILENO) && tcgetpgrp(STDIN_FILENO) == getpgrp() && tcgetattr(STDIN_FILENO, &orig) == 0) {
             struct termios raw = orig;
             raw.c_lflag &= ~(ICANON | ECHO);
             raw.c_cc[VMIN] = 0;
@@ -208,11 +209,15 @@ static void on_world_odom(int idx, const gz::msgs::Odometry& msg) {
 int main(int argc, char** argv) {
     std::signal(SIGINT, sigint_handler);
     std::signal(SIGTERM, sigint_handler);
-    TerminalRawGuard term_guard;
 
     ControlAlgoMode selected_algo = ALGO_ITSMC;
     std::string serial_port;
     bool use_esp32 = true;
+    bool use_docl = false;
+    bool helical_mode = false;
+    bool disturb_enabled = false;
+    float auto_start_duration_s = -1.0f;
+    std::string custom_log_path;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -220,6 +225,17 @@ int main(int argc, char** argv) {
             g_use_estimator = false;
         } else if (arg == "--no-esp32") {
             use_esp32 = false;
+        } else if (arg == "--ctrl" && i + 1 < argc) {
+            std::string cval = argv[++i];
+            use_docl = (cval == "docl" || cval == "DO-CL" || cval == "rl");
+        } else if (arg == "--helical") {
+            helical_mode = true;
+        } else if (arg == "--disturb") {
+            disturb_enabled = true;
+        } else if (arg == "--auto-start" && i + 1 < argc) {
+            auto_start_duration_s = std::stof(argv[++i]);
+        } else if (arg == "--log-out" && i + 1 < argc) {
+            custom_log_path = argv[++i];
         } else if (arg == "--algo" && i + 1 < argc) {
             selected_algo = parse_algo_arg(argv[++i]);
         } else if (arg.rfind("--algo=", 0) == 0) {
@@ -228,6 +244,8 @@ int main(int argc, char** argv) {
             serial_port = arg;
         }
     }
+    TerminalRawGuard term_guard(auto_start_duration_s <= 0.0f);
+    const bool rich_log = !custom_log_path.empty() || use_docl || disturb_enabled || (auto_start_duration_s > 0.0f);
 
     int serial_fd = -1;
     if (use_esp32) {
@@ -251,6 +269,10 @@ int main(int argc, char** argv) {
               << std::endl;
 
     gz::transport::Node gz_node;
+    gz::transport::Node::Publisher wrench_pub =
+        gz_node.Advertise<gz::msgs::EntityWrench>("/world/default/wrench");
+    gz::transport::Node::Publisher wrench_clear_pub =
+        gz_node.Advertise<gz::msgs::Entity>("/world/default/wrench/clear");
     std::array<gz::transport::Node::Publisher, 4> motor_pubs;
     std::array<gz::transport::Node::Publisher, 4> motor_pubs_alt;
     for (int k = 0; k < 4; ++k) {
@@ -320,13 +342,34 @@ int main(int argc, char** argv) {
     // Log Formation CSV
     std::filesystem::create_directories("logs/formation/trajectory");
     std::filesystem::create_directories("DroneHITL/logs/formation/trajectory");
-    std::string log_path = "logs/formation/trajectory/latest_formation.csv";
+    std::string log_path = custom_log_path.empty() ? "logs/formation/trajectory/latest_formation.csv" : custom_log_path;
+    if (std::filesystem::path(log_path).has_parent_path()) {
+        std::filesystem::create_directories(std::filesystem::path(log_path).parent_path());
+    }
     std::ofstream log_file(log_path, std::ios::out | std::ios::trunc);
-    log_file << "time_s,p0_x,p0_y,p0_z,"
-             << "x1,y1,z1,x2,y2,z2,x3,y3,z3,x4,y4,z4,"
-             << "pd1_x,pd1_y,pd1_z,pd2_x,pd2_y,pd2_z,pd3_x,pd3_y,pd3_z,pd4_x,pd4_y,pd4_z\n";
+    if (rich_log) {
+        log_file << "time_s,p0_x,p0_y,p0_z";
+        for (int k = 1; k <= 4; ++k) {
+            log_file << ",x" << k << ",y" << k << ",z" << k
+                     << ",pd" << k << "_x,pd" << k << "_y,pd" << k << "_z"
+                     << ",r" << k << ",p" << k << ",yaw" << k
+                     << ",rd" << k << ",pd_ang" << k << ",yawd" << k
+                     << ",dpt" << k << "_x,dpt" << k << "_y,dpt" << k << "_z"
+                     << ",dph" << k << "_x,dph" << k << "_y,dph" << k << "_z"
+                     << ",det" << k << "_r,det" << k << "_p,det" << k << "_y"
+                     << ",deh" << k << "_r,deh" << k << "_p,deh" << k << "_y";
+            for (int w = 0; w < 9; ++w) log_file << ",wp" << k << "_" << w;
+            for (int w = 0; w < 9; ++w) log_file << ",we" << k << "_" << w;
+        }
+        log_file << "\n";
+    } else {
+        log_file << "time_s,p0_x,p0_y,p0_z,"
+                 << "x1,y1,z1,x2,y2,z2,x3,y3,z3,x4,y4,z4,"
+                 << "pd1_x,pd1_y,pd1_z,pd2_x,pd2_y,pd2_z,pd3_x,pd3_y,pd3_z,pd4_x,pd4_y,pd4_z\n";
+    }
 
     DroneFormation::DistributedFormationCoordinator formation;
+    formation.set_helical_mode(helical_mode);
     std::vector<uint8_t> rx_buf;
     std::array<float, 4> esp_motors{0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t esp_rx_count = 0;
@@ -345,6 +388,45 @@ int main(int argc, char** argv) {
     std::cout << "\n[⏸ STANDBY] Cả 4 Drone đang nằm yên trên bãi đáp. Nhấn phím [1] để cất cánh đội hình Kim cương | [0] Hạ cánh | [Ctrl+C] Thoát.\n"
               << std::endl;
 
+    std::mutex wrench_mtx;
+    std::array<DroneFormation::Vec3, 4> shared_dpt{};
+    std::array<DroneFormation::Vec3, 4> shared_det{};
+    bool shared_wrench_active = false;
+    std::thread wrench_thread;
+    if (disturb_enabled) {
+        wrench_thread = std::thread([&]() {
+            constexpr float M_KG = DroneFormation::DOCriticFormationController::MASS_KG;
+            constexpr float JX_V = DroneFormation::DOCriticFormationController::JX;
+            constexpr float JY_V = DroneFormation::DOCriticFormationController::JY;
+            constexpr float JZ_V = DroneFormation::DOCriticFormationController::JZ;
+            while (g_running) {
+                bool act = false;
+                std::array<DroneFormation::Vec3, 4> dpt_c{}, det_c{};
+                {
+                    std::lock_guard<std::mutex> lk(wrench_mtx);
+                    act = shared_wrench_active;
+                    dpt_c = shared_dpt;
+                    det_c = shared_det;
+                }
+                if (act) {
+                    for (int k = 0; k < 4; ++k) {
+                        gz::msgs::EntityWrench wmsg;
+                        wmsg.mutable_entity()->set_name("x500_" + std::to_string(k + 1) + "::base_link");
+                        wmsg.mutable_entity()->set_type(gz::msgs::Entity::LINK);
+                        wmsg.mutable_wrench()->mutable_force()->set_x(M_KG * dpt_c[k].x);
+                        wmsg.mutable_wrench()->mutable_force()->set_y(M_KG * dpt_c[k].y);
+                        wmsg.mutable_wrench()->mutable_force()->set_z(M_KG * dpt_c[k].z);
+                        wmsg.mutable_wrench()->mutable_torque()->set_x(JX_V * det_c[k].x);
+                        wmsg.mutable_wrench()->mutable_torque()->set_y(JY_V * det_c[k].y);
+                        wmsg.mutable_wrench()->mutable_torque()->set_z(JZ_V * det_c[k].z);
+                        wrench_pub.Publish(wmsg);
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            }
+        });
+    }
+
     auto t_start = std::chrono::steady_clock::now();
     auto last_loop_time = t_start;
     auto last_hud = t_start;
@@ -361,9 +443,19 @@ int main(int argc, char** argv) {
             cur_st[k] = g_drones[k].state;
         }
 
-        // Đọc phím điều khiển không chặn (hỗ trợ nhấn thẳng '1' hoặc '1' + Enter)
+        // Đọc phím điều khiển không chặn hoặc auto-start benchmark
         char key = read_key_nonblocking();
-        if (key == '1' && mode != FlightMode::FLYING) {
+        if (auto_start_duration_s > 0.0f && mode == FlightMode::STANDBY) {
+            formation.sync_start_positions(cur_st);
+            esp_virtual_alt = cur_st[0].z;
+            esp_virtual_alt_init = false;
+            fallback_warned = false;
+            mode = FlightMode::FLYING;
+            std::cout << "\n[🚀 AUTO-BENCH] Bắt đầu bay tự động (" << (use_docl ? "DO-CL" : "SMC+HGO")
+                      << (helical_mode ? ", Helical" : ", Circle")
+                      << (disturb_enabled ? ", Disturbance ON" : "")
+                      << ") trong " << auto_start_duration_s << "s..." << std::endl;
+        } else if (key == '1' && mode != FlightMode::FLYING) {
             formation.sync_start_positions(cur_st);
             esp_virtual_alt = cur_st[0].z;
             esp_virtual_alt_init = false;
@@ -379,6 +471,34 @@ int main(int argc, char** argv) {
             formation.step_consensus(0.010f);
         } else if (mode == FlightMode::LANDING) {
             formation.step_landing(0.010f);
+        }
+
+        // Tiêm nhiễu lực & mô-men vật lý thời biến (khi --disturb bật và sim_t >= 3.5s)
+        std::array<DroneFormation::Vec3, 4> dpt_true{};
+        std::array<DroneFormation::Vec3, 4> det_true{};
+        const float sim_t_now = formation.get_sim_time();
+        if (disturb_enabled && mode == FlightMode::FLYING && sim_t_now >= 3.5f) {
+            const float td = sim_t_now - 3.5f;
+            const float c02 = std::cos(0.2f * td);
+            const float s05 = std::sin(0.5f * td);
+            const float s02 = std::sin(0.2f * td);
+            const float dpx = 0.85f * s05 * c02 * c02;
+            const float dpy = 0.85f * s05 * s05 * std::cos(0.1f * td);
+            const float dpz = 0.65f * s02 * s02;
+            const float der = 0.35f * std::sin(0.1f * td) * std::cos(0.3f * td);
+            const float dep = 0.35f * std::cos(0.1f * td) * std::sin(0.4f * td);
+            const float dey = 0.25f * std::sin(0.1f * td) * std::sin(0.3f * td);
+            for (int k = 0; k < 4; ++k) {
+                dpt_true[k] = {dpx, dpy, dpz};
+                det_true[k] = {der, dep, dey};
+            }
+            std::lock_guard<std::mutex> lk(wrench_mtx);
+            shared_dpt = dpt_true;
+            shared_det = det_true;
+            shared_wrench_active = true;
+        } else if (disturb_enabled) {
+            std::lock_guard<std::mutex> lk(wrench_mtx);
+            shared_wrench_active = false;
         }
 
         // Cập nhật VehicleState Drone 1 cho QGC
@@ -514,7 +634,8 @@ int main(int argc, char** argv) {
             if (mode == FlightMode::LANDING && cur_st[0].z < 0.22f) {
                 m1 = {0.0f, 0.0f, 0.0f, 0.0f};
             } else {
-                m1 = formation.compute_drone_motors(0, cur_st[0], 0.010f, true);
+                m1 = use_docl ? formation.compute_drone_motors_docl(0, cur_st[0], 0.010f, true)
+                              : formation.compute_drone_motors(0, cur_st[0], 0.010f, true);
             }
         }
 
@@ -528,9 +649,11 @@ int main(int argc, char** argv) {
         for (int k = 1; k < 4; ++k) {
             std::array<float, 4> mk{0.0f, 0.0f, 0.0f, 0.0f};
             if (mode == FlightMode::FLYING) {
-                mk = formation.compute_drone_motors(k, cur_st[k], 0.010f, true);
+                mk = use_docl ? formation.compute_drone_motors_docl(k, cur_st[k], 0.010f, true)
+                              : formation.compute_drone_motors(k, cur_st[k], 0.010f, true);
             } else if (mode == FlightMode::LANDING && cur_st[k].z >= 0.22f) {
-                mk = formation.compute_drone_motors(k, cur_st[k], 0.010f, true);
+                mk = use_docl ? formation.compute_drone_motors_docl(k, cur_st[k], 0.010f, true)
+                              : formation.compute_drone_motors(k, cur_st[k], 0.010f, true);
             }
             pub_motors(k, mk);
         }
@@ -552,14 +675,43 @@ int main(int argc, char** argv) {
         // Ghi log CSV 4 Drone + Leader (chỉ ghi khi đang bay / hạ cánh)
         const auto& p0 = formation.get_leader_pos();
         if (mode != FlightMode::STANDBY) {
-            log_file << std::fixed << std::setprecision(4)
+            log_file << std::fixed << std::setprecision(5)
                      << formation.get_sim_time() << "," << p0.x << "," << p0.y << "," << p0.z;
-            for (int k = 0; k < 4; ++k) log_file << "," << cur_st[k].x << "," << cur_st[k].y << "," << cur_st[k].z;
-            for (int k = 0; k < 4; ++k) {
-                const auto& pd = formation.get_p_des(k);
-                log_file << "," << pd.x << "," << pd.y << "," << pd.z;
+            if (rich_log) {
+                for (int k = 0; k < 4; ++k) {
+                    const auto& pd = formation.get_p_des(k);
+                    const auto& eta_d = use_docl ? formation.get_docl_controller(k).get_eta_des()
+                                                 : formation.get_smc_controller(k).get_eta_des();
+                    const auto dp_hat = use_docl ? formation.get_docl_controller(k).get_dp_hat()
+                                                 : DroneFormation::Vec3{};
+                    const auto de_hat = use_docl ? formation.get_docl_controller(k).get_deta_hat()
+                                                 : DroneFormation::Vec3{};
+                    const auto& wp = formation.get_docl_controller(k).get_wp();
+                    const auto& we = formation.get_docl_controller(k).get_we();
+                    log_file << "," << cur_st[k].x << "," << cur_st[k].y << "," << cur_st[k].z
+                             << "," << pd.x << "," << pd.y << "," << pd.z
+                             << "," << cur_st[k].roll << "," << cur_st[k].pitch << "," << cur_st[k].yaw
+                             << "," << eta_d.x << "," << eta_d.y << "," << eta_d.z
+                             << "," << dpt_true[k].x << "," << dpt_true[k].y << "," << dpt_true[k].z
+                             << "," << dp_hat.x << "," << dp_hat.y << "," << dp_hat.z
+                             << "," << det_true[k].x << "," << det_true[k].y << "," << det_true[k].z
+                             << "," << de_hat.x << "," << de_hat.y << "," << de_hat.z;
+                    for (int w = 0; w < 9; ++w) log_file << "," << wp[w];
+                    for (int w = 0; w < 9; ++w) log_file << "," << we[w];
+                }
+                log_file << "\n";
+            } else {
+                for (int k = 0; k < 4; ++k) log_file << "," << cur_st[k].x << "," << cur_st[k].y << "," << cur_st[k].z;
+                for (int k = 0; k < 4; ++k) {
+                    const auto& pd = formation.get_p_des(k);
+                    log_file << "," << pd.x << "," << pd.y << "," << pd.z;
+                }
+                log_file << "\n";
             }
-            log_file << "\n";
+        }
+        if (auto_start_duration_s > 0.0f && formation.get_sim_time() >= auto_start_duration_s) {
+            std::cout << "\n[✓] Hoàn tất benchmark " << formation.get_sim_time() << "s!" << std::endl;
+            g_running = false;
         }
 
         const char* mode_str = (mode == FlightMode::STANDBY) ? "STANDBY"
@@ -596,10 +748,20 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
+    if (wrench_thread.joinable()) wrench_thread.join();
     log_file.close();
     try {
-        std::filesystem::copy_file(log_path, "DroneHITL/logs/formation/trajectory/latest_formation.csv",
-                                   std::filesystem::copy_options::overwrite_existing);
+        if (custom_log_path.empty()) {
+            std::filesystem::copy_file(log_path, "DroneHITL/logs/formation/trajectory/latest_formation.csv",
+                                       std::filesystem::copy_options::overwrite_existing);
+        } else if (log_path.rfind("DroneHITL/", 0) != 0) {
+            std::string dh_dst = "DroneHITL/" + log_path;
+            if (std::filesystem::path(dh_dst).has_parent_path()) {
+                std::filesystem::create_directories(std::filesystem::path(dh_dst).parent_path());
+            }
+            std::filesystem::copy_file(log_path, dh_dst,
+                                       std::filesystem::copy_options::overwrite_existing);
+        }
     } catch (...) {}
 
     mavlink_bridge.shutdown();
@@ -608,6 +770,12 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 4; ++i) stop_msg.add_velocity(0.0f);
         motor_pubs[k].Publish(stop_msg);
         motor_pubs_alt[k].Publish(stop_msg);
+        if (disturb_enabled) {
+            gz::msgs::Entity clr;
+            clr.set_name("x500_" + std::to_string(k + 1) + "::base_link");
+            clr.set_type(gz::msgs::Entity::LINK);
+            wrench_clear_pub.Publish(clr);
+        }
     }
     if (osc_sock >= 0) close(osc_sock);
     if (serial_fd >= 0) close(serial_fd);

@@ -1115,9 +1115,13 @@ void MavlinkBridge::thread_worker() {
         send_attitude();
         send_local_position_ned();
 
-        // 2. Gói tin tốc độ trung bình (10Hz - mỗi 100ms)
-        if (loop_count % 5 == 0) {
+        // 2. Gói tin vị trí GPS sang QGC ở 25Hz (mỗi 40ms) để vẽ vệt quỹ đạo số 8 tròn mượt
+        if (loop_count % 2 == 0) {
             send_global_position_int();
+        }
+
+        // 3. Gói tin trạng thái trung bình (10Hz - mỗi 100ms)
+        if (loop_count % 5 == 0) {
             send_gps_raw_int();
             send_vfr_hud();
             send_extended_sys_state();

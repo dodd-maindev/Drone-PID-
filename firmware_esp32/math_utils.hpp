@@ -1,4 +1,6 @@
 #pragma once
+#ifndef DRONE_MATH_UTILS_DEFINED
+#define DRONE_MATH_UTILS_DEFINED
 #include <cmath>
 #include <array>
 #include <algorithm>
@@ -62,3 +64,4 @@ inline T clamp(T val, T min_val, T max_val) {
 }
 
 } // namespace DroneMath
+#endif // DRONE_MATH_UTILS_DEFINED
