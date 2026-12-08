@@ -908,6 +908,9 @@ public:
         return out;
     }
 
+    float get_rl_wp(int idx) const { return rl_pos_ctrl_.get_wp(idx); }
+    float get_rl_we(int idx) const { return rl_att_ctrl_.get_we(idx); }
+
 private:
     enum class State { DISARMED, GROUND_IDLE, FLYING };
     State state_{State::DISARMED};
@@ -936,9 +939,11 @@ int main(int argc, char** argv) {
     bool no_esp32 = false;
     bool auto_exit = false;
     bool is_iftsmc = false;
+    bool inject_disturbance = false;
     DroneControl::Figure8Config f8_cfg;
     ControlAlgoMode selected_algo = ALGO_ITSMC;
     std::string serial_port = "";
+    std::string weights_log_path = "";
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--auto" || arg == "-a") {
@@ -960,6 +965,10 @@ int main(int argc, char** argv) {
             no_esp32 = true;
         } else if (arg == "--auto-exit") {
             auto_exit = true;
+        } else if (arg == "--log-weights" && i + 1 < argc) {
+            weights_log_path = argv[++i];
+        } else if (arg == "--disturb" || arg == "--disturbance") {
+            inject_disturbance = true;
         } else if (arg == "--no-estimator" || arg == "--world-odom") {
             g_state_source = STATE_WORLD_ODOM;
         } else if (arg == "--raw-sensor") {
@@ -1163,6 +1172,13 @@ int main(int argc, char** argv) {
     // Khởi tạo Bộ ghi log bám quỹ đạo TrajectoryLogger phục vụ vẽ đồ thị định lượng
     DroneUtils::TrajectoryLogger traj_logger;
     auto traj_start_time = std::chrono::steady_clock::now();
+    std::ofstream weights_file;
+    if (!weights_log_path.empty()) {
+        weights_file.open(weights_log_path, std::ios::out | std::ios::trunc);
+        if (weights_file.is_open()) {
+            weights_file << "time_s,wp0,wp1,wp2,wp3,wp4,wp5,wp6,wp7,wp8,we0,we1,we2,we3,we4,we5,we6,we7,we8\n";
+        }
+    }
 
     waypoint_nav.set_waypoint_reached_callback([](uint16_t seq) {
         g_mavlink_bridge.send_mission_item_reached(seq);
@@ -1868,7 +1884,8 @@ int main(int argc, char** argv) {
                     entry.err_y = send_pkt.y - nav_cmd.target_y;
                     entry.err_z = send_pkt.z - nav_cmd.target_z;
                     entry.err_dist_3d = std::sqrt(entry.err_x * entry.err_x + entry.err_y * entry.err_y + entry.err_z * entry.err_z);
-                    entry.err_yaw_deg = (send_pkt.yaw - nav_cmd.target_yaw_rad) * 180.0f / static_cast<float>(M_PI);
+                    float dyaw = send_pkt.yaw - nav_cmd.target_yaw_rad;
+                    entry.err_yaw_deg = std::atan2(std::sin(dyaw), std::cos(dyaw)) * 180.0f / static_cast<float>(M_PI);
 
                     entry.actual_vx = send_pkt.vx;
                     entry.actual_vy = send_pkt.vy;
@@ -1885,8 +1902,18 @@ int main(int argc, char** argv) {
                     entry.w3 = last_motor_w3;
                     entry.wp_seq = nav_cmd.target_wp_seq;
                     entry.nav_mode = static_cast<int>(waypoint_nav.get_nav_mode());
+                    entry.target_roll_deg  = last_esp_roll;
+                    entry.target_pitch_deg = last_esp_pitch;
+                    entry.err_roll_deg     = entry.roll_deg - entry.target_roll_deg;
+                    entry.err_pitch_deg    = entry.pitch_deg - entry.target_pitch_deg;
 
                     traj_logger.log(entry);
+                    if (weights_file.is_open() && no_esp32) {
+                        weights_file << std::fixed << std::setprecision(6) << entry.time_s;
+                        for (int wi = 0; wi < 9; ++wi) weights_file << "," << local_fw.get_rl_wp(wi);
+                        for (int wi = 0; wi < 9; ++wi) weights_file << "," << local_fw.get_rl_we(wi);
+                        weights_file << "\n";
+                    }
                 }
 
                 // Nếu đã hoàn thành toàn bộ lộ trình và đang ở chế độ HOLD khóa vị trí đích quá 3 giây:
@@ -1896,6 +1923,10 @@ int main(int argc, char** argv) {
                     if (s_hold_time_s >= 3.0f && !s_traj_session_done) {
                         s_traj_session_done = true;
                         traj_logger.stop();
+                        if (weights_file.is_open()) {
+                            weights_file.flush();
+                            weights_file.close();
+                        }
                         std::cout << "\n[📊 TRAJECTORY] Đã khóa chốt vị trí đích ổn định! Tự động tạo đồ thị bám quỹ đạo..." << std::endl;
                         std::string plot_cmd = "python3 scripts/plot_trajectory.py \"" + traj_logger.get_latest_log_path() + "\" > /dev/null 2>&1 &";
                         int ret = system(plot_cmd.c_str());
@@ -1950,11 +1981,26 @@ int main(int argc, char** argv) {
         static ControlAlgoMode esp_active_algo = selected_algo;
         auto apply_actuator_packet = [&](const ActuatorPacket& in_pkt) {
             if (flip_phase == PHASE_IDLE) {
+                float w0_cmd = in_pkt.w0;
+                float w1_cmd = in_pkt.w1;
+                float w2_cmd = in_pkt.w2;
+                float w3_cmd = in_pkt.w3;
+                if (inject_disturbance && is_armed && send_pkt.z > 1.0f) {
+                    double td = std::chrono::duration<double>(now - loop_start).count();
+                    float d_r = 8.0f * std::sin(1.7f * td) + 4.0f * std::cos(3.3f * td);
+                    float d_p = 7.5f * std::cos(1.3f * td) - 4.0f * std::sin(2.9f * td);
+                    float d_y = 9.0f * std::sin(0.9f * td) + 4.5f * std::cos(2.1f * td);
+                    float d_z = 5.0f * std::sin(0.7f * td);
+                    w0_cmd = DroneMath::clamp(w0_cmd + d_r - d_p + d_y + d_z, 100.0f, 1000.0f);
+                    w1_cmd = DroneMath::clamp(w1_cmd - d_r + d_p + d_y + d_z, 100.0f, 1000.0f);
+                    w2_cmd = DroneMath::clamp(w2_cmd + d_r + d_p - d_y + d_z, 100.0f, 1000.0f);
+                    w3_cmd = DroneMath::clamp(w3_cmd - d_r - d_p - d_y + d_z, 100.0f, 1000.0f);
+                }
                 gz::msgs::Actuators motor_msg;
-                motor_msg.add_velocity(in_pkt.w0);
-                motor_msg.add_velocity(in_pkt.w1);
-                motor_msg.add_velocity(in_pkt.w2);
-                motor_msg.add_velocity(in_pkt.w3);
+                motor_msg.add_velocity(w0_cmd);
+                motor_msg.add_velocity(w1_cmd);
+                motor_msg.add_velocity(w2_cmd);
+                motor_msg.add_velocity(w3_cmd);
                 motor_pub.Publish(motor_msg);
                 motor_pub_alt.Publish(motor_msg);
                 last_motor_w0 = in_pkt.w0;
@@ -2267,6 +2313,10 @@ int main(int argc, char** argv) {
         std::string plot_cmd = "python3 scripts/plot_trajectory.py \"" + traj_logger.get_latest_log_path() + "\" > /dev/null 2>&1 &";
         int ret = system(plot_cmd.c_str());
         (void)ret;
+    }
+    if (weights_file.is_open()) {
+        weights_file.flush();
+        weights_file.close();
     }
 
     set_nonblocking_terminal(false);

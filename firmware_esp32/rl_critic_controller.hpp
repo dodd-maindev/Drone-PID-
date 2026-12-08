@@ -58,36 +58,36 @@ class RLCriticPositionController {
 public:
     enum class AxisMode { DRIVING, BRAKING, HOLD };
 
-    RLCriticPositionController() {
-        reset();
-    }
-
-    void reset() {
-        // Khởi tạo ~92% nghiệm Riccati để đảm bảo bay mượt ngay từ đầu và trọng số Wp hội tụ trực tuyến
-        static constexpr float kWpInit[9] = {
-            0.830f, 0.830f, 1.920f,
-            0.625f, 0.625f, 0.560f,
-            0.832f, 0.832f, 1.075f
-        };
-        for (int i = 0; i < 9; ++i) {
-            wp_init_[i] = kWpInit[i];
-            wp_[i]      = kWpInit[i];
+        RLCriticPositionController() {
+            reset();
         }
 
-        for (int i = 0; i < 3; ++i) {
-            p_hat_[i]     = 0.0f;
-            dp_hat_[i]    = 0.0f;
-            dis_p_hat_[i] = 0.0f;
-        }
-        up_eff_[0] = 0.0f;
-        up_eff_[1] = 0.0f;
-        up_eff_[2] = FlightConfig::RLCritic::MASS_KG * FlightConfig::RLCritic::GRAVITY;
-        eso_init_ = false;
+        void reset() {
+            // Khởi tạo ~92% nghiệm Riccati để đảm bảo bay mượt ngay từ đầu và trọng số Wp hội tụ trực tuyến
+            static constexpr float kWpInit[9] = {
+                0.830f, 0.830f, 1.920f,
+                0.625f, 0.625f, 0.560f,
+                0.832f, 0.832f, 1.075f
+            };
+            for (int i = 0; i < 9; ++i) {
+                wp_init_[i] = kWpInit[i];
+                wp_[i]      = kWpInit[i];
+            }
 
-        anchor_x_ = 0.0f;
-        anchor_y_ = 0.0f;
-        ref_x_ = 0.0f;
-        ref_y_ = 0.0f;
+            for (int i = 0; i < 3; ++i) {
+                p_hat_[i]     = 0.0f;
+                dp_hat_[i]    = 0.0f;
+                dis_p_hat_[i] = 0.0f;
+            }
+            up_eff_[0] = 0.0f;
+            up_eff_[1] = 0.0f;
+            up_eff_[2] = FlightConfig::RLCritic::MASS_KG * FlightConfig::RLCritic::GRAVITY;
+            eso_init_ = false;
+
+            anchor_x_ = 0.0f;
+            anchor_y_ = 0.0f;
+            ref_x_ = 0.0f;
+            ref_y_ = 0.0f;
         has_anchor_ = false;
         mode_x_ = AxisMode::HOLD;
         mode_y_ = AxisMode::HOLD;

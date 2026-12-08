@@ -171,7 +171,8 @@ bool TrajectoryLogger::start(const std::string& log_dir, const std::string& pref
               << "cmd_vx,cmd_vy,cmd_alt_vel,"
               << "roll_deg,pitch_deg,"
               << "w0,w1,w2,w3,"
-              << "wp_seq,nav_mode\n";
+              << "wp_seq,nav_mode,"
+              << "target_roll_deg,target_pitch_deg,err_roll_deg,err_pitch_deg\n";
 
         is_logging_ = true;
         records_count_ = 0;
@@ -221,7 +222,11 @@ void TrajectoryLogger::log(const TrajectoryLogEntry& entry) {
           << entry.w2 << ","
           << entry.w3 << ","
           << entry.wp_seq << ","
-          << entry.nav_mode << "\n";
+          << entry.nav_mode << ","
+          << entry.target_roll_deg << ","
+          << entry.target_pitch_deg << ","
+          << entry.err_roll_deg << ","
+          << entry.err_pitch_deg << "\n";
 
     records_count_++;
 }

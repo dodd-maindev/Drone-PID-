@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sdf version="1.9">
+  <model name="x500_swarm_red">
+    <pose>0 0 0.24 0 0 0</pose>
+    <static>false</static>
+    <self_collide>false</self_collide>
+    <link name="base_link">
+      <gravity>false</gravity>
+      <kinematic>true</kinematic>
+      <inertial>
+        <mass>2.064</mass>
+        <inertia>
+          <ixx>0.02167</ixx><ixy>0</ixy><ixz>0</ixz>
+          <iyy>0.02167</iyy><iyz>0</iyz><izz>0.040</izz>
+        </inertia>
+      </inertial>
+
+      <!-- Khung X500 nguyên bản (GPU instancing dùng chung mesh toàn đàn) -->
+      <visual name="base_link_visual">
+        <pose>0 0 0.025 0 0 3.141592654</pose>
+        <cast_shadows>false</cast_shadows>
+        <geometry><mesh><scale>1 1 1</scale><uri>model://x500_base/meshes/NXP-HGD-CF.dae</uri></mesh></geometry>
+      </visual>
+      <visual name="motor_base_0">
+        <pose>0.174 0.174 0.032 0 0 -0.45</pose>
+        <cast_shadows>false</cast_shadows>
+        <geometry><mesh><scale>1 1 1</scale><uri>model://x500_base/meshes/5010Base.dae</uri></mesh></geometry>
+      </visual>
+      <visual name="motor_base_1">
+        <pose>-0.174 0.174 0.032 0 0 -0.45</pose>
+        <cast_shadows>false</cast_shadows>
+        <geometry><mesh><scale>1 1 1</scale><uri>model://x500_base/meshes/5010Base.dae</uri></mesh></geometry>
+      </visual>
+      <visual name="motor_base_2">
+        <pose>0.174 -0.174 0.032 0 0 -0.45</pose>
+        <cast_shadows>false</cast_shadows>
+        <geometry><mesh><scale>1 1 1</scale><uri>model://x500_base/meshes/5010Base.dae</uri></mesh></geometry>
+      </visual>
+      <visual name="motor_base_3">
+        <pose>-0.174 -0.174 0.032 0 0 -0.45</pose>
+        <cast_shadows>false</cast_shadows>
+        <geometry><mesh><scale>1 1 1</scale><uri>model://x500_base/meshes/5010Base.dae</uri></mesh></geometry>
+      </visual>
+      <visual name="rotor_0_prop">
+        <pose>0.152 -0.3203846 0.044 0 0 0</pose>
+        <cast_shadows>false</cast_shadows>
+        <geometry><mesh><scale>0.8461538 0.8461538 0.8461538</scale><uri>model://x500_base/meshes/1345_prop_ccw.stl</uri></mesh></geometry>
+        <material><ambient>0.18 0.18 0.20 1</ambient><diffuse>0.25 0.25 0.28 1</diffuse></material>
+      </visual>
+      <visual name="rotor_1_prop">
+        <pose>-0.196 0.0276154 0.044 0 0 0</pose>
+        <cast_shadows>false</cast_shadows>
+        <geometry><mesh><scale>0.8461538 0.8461538 0.8461538</scale><uri>model://x500_base/meshes/1345_prop_ccw.stl</uri></mesh></geometry>
+        <material><ambient>0.18 0.18 0.20 1</ambient><diffuse>0.25 0.25 0.28 1</diffuse></material>
+      </visual>
+      <visual name="rotor_2_prop">
+        <pose>0.152 0.0276154 0.044 0 0 0</pose>
+        <cast_shadows>false</cast_shadows>
+        <geometry><mesh><scale>0.8461538 0.8461538 0.8461538</scale><uri>model://x500_base/meshes/1345_prop_cw.stl</uri></mesh></geometry>
+        <material><ambient>0.18 0.18 0.20 1</ambient><diffuse>0.25 0.25 0.28 1</diffuse></material>
+      </visual>
+      <visual name="rotor_3_prop">
+        <pose>-0.196 -0.3203846 0.044 0 0 0</pose>
+        <cast_shadows>false</cast_shadows>
+        <geometry><mesh><scale>0.8461538 0.8461538 0.8461538</scale><uri>model://x500_base/meshes/1345_prop_cw.stl</uri></mesh></geometry>
+        <material><ambient>0.18 0.18 0.20 1</ambient><diffuse>0.25 0.25 0.28 1</diffuse></material>
+      </visual>
+
+      <!-- Đèn LED Light-Show phát sáng rực rỡ trên nền trời chạng vạng -->
+      <visual name="led_beacon_top">
+        <pose>0 0 0.095 0 0 0</pose>
+        <cast_shadows>false</cast_shadows>
+        <geometry><sphere><radius>0.13</radius></sphere></geometry>
+        <material>
+          <ambient>1.00 0.18 0.05 1</ambient>
+          <diffuse>1.00 0.18 0.05 1</diffuse>
+          <emissive>1.00 0.18 0.05 1</emissive>
+        </material>
+      </visual>
+      <visual name="led_beacon_bottom">
+        <pose>0 0 -0.045 0 0 0</pose>
+        <cast_shadows>false</cast_shadows>
+        <geometry><sphere><radius>0.09</radius></sphere></geometry>
+        <material>
+          <ambient>1.00 0.18 0.05 1</ambient>
+          <diffuse>1.00 0.18 0.05 1</diffuse>
+          <emissive>1.00 0.18 0.05 1</emissive>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>

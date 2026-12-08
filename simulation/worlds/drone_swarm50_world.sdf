@@ -1,0 +1,370 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sdf version="1.9">
+  <world name="default">
+    <physics type="ode">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+      <real_time_update_rate>250</real_time_update_rate>
+      <ode>
+        <solver><type>quick</type><iters>25</iters><sor>1.3</sor></solver>
+        <constraints><cfm>0.00001</cfm><erp>0.2</erp><contact_max_correcting_vel>100.0</contact_max_correcting_vel><contact_surface_layer>0.001</contact_surface_layer></constraints>
+      </ode>
+    </physics>
+    <gravity>0 0 -9.8</gravity>
+    <magnetic_field>6e-06 2.3e-05 -4.2e-05</magnetic_field>
+    <atmosphere type="adiabatic"/>
+
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster">
+      <state_hertz>30</state_hertz>
+    </plugin>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>
+    <plugin filename="gz-sim-navsat-system" name="gz::sim::systems::NavSat"/>
+    <plugin filename="gz-sim-air-pressure-system" name="gz::sim::systems::AirPressure"/>
+    <plugin filename="gz-sim-magnetometer-system" name="gz::sim::systems::Magnetometer"/>
+
+    <wind><linear_velocity>1.2 0.4 0</linear_velocity></wind>
+    <plugin filename="gz-sim-wind-effects-system" name="gz::sim::systems::WindEffects">
+      <force_approximation_scaling_factor>0.004</force_approximation_scaling_factor>
+      <horizontal>
+        <magnitude><time_for_rise>4.0</time_for_rise><sin><amplitude_percent>0.25</amplitude_percent><period>6.0</period></sin></magnitude>
+        <direction><time_for_rise>8.0</time_for_rise><sin><amplitude>0.25</amplitude><period>10.0</period></sin></direction>
+      </horizontal>
+    </plugin>
+
+    <!-- Camera góc rộng nhìn trọn cả Show 50 Drone -->
+    <gui fullscreen="0">
+      <camera name="user_camera">
+        <pose>-28.0 0.0 16.0 0 0.30 0</pose>
+        <clip><near>0.2</near><far>800.0</far></clip>
+      </camera>
+    </gui>
+
+    <!-- Bầu trời chạng vạng tối dịu để 50 đèn LED nổi bật rực rỡ -->
+    <scene>
+      <grid>false</grid>
+      <ambient>0.24 0.26 0.34 1</ambient>
+      <background>0.05 0.07 0.15 1</background>
+      <shadows>false</shadows>
+    </scene>
+
+    <light name="twilight_sun" type="directional">
+      <pose>0 0 400 0 0 0</pose>
+      <cast_shadows>false</cast_shadows>
+      <intensity>0.48</intensity>
+      <direction>0.4 0.3 -0.8</direction>
+      <diffuse>0.92 0.72 0.56 1</diffuse>
+      <specular>0.2 0.2 0.25 1</specular>
+    </light>
+
+    <!-- Mặt đất & đường băng tối dịu -->
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry><plane><normal>0 0 1</normal><size>600 600</size></plane></geometry>
+          <surface><friction><ode/></friction></surface>
+        </collision>
+        <visual name="visual">
+          <geometry><plane><normal>0 0 1</normal><size>600 600</size></plane></geometry>
+          <material>
+            <ambient>0.09 0.14 0.09 1</ambient>
+            <diffuse>0.12 0.18 0.12 1</diffuse>
+            <specular>0.02 0.02 0.02 1</specular>
+          </material>
+        </visual>
+      </link>
+      <pose>0 0 0 0 0 0</pose>
+    </model>
+
+    <!-- Đường nhựa -->
+    <model name="asphalt_road">
+      <static>true</static>
+      <link name="link">
+        <visual name="main_road">
+          <pose>20.0 0 0.015 0 0 0</pose>
+          <geometry><box><size>8.0 200.0 0.03</size></box></geometry>
+          <material><ambient>0.10 0.10 0.12 1</ambient><diffuse>0.14 0.14 0.16 1</diffuse></material>
+        </visual>
+        <visual name="road_stripes">
+          <pose>20.0 0 0.033 0 0 0</pose>
+          <geometry><box><size>0.2 190.0 0.005</size></box></geometry>
+          <material><ambient>0.85 0.70 0.1 1</ambient><diffuse>0.85 0.70 0.1 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Bãi đáp ISILAB trung tâm -->
+    <include>
+      <name>isilab_central_launchpad</name>
+      <uri>model://isilab_launchpad</uri>
+      <pose>0 0 0 0 0 0</pose>
+    </include>
+    <include>
+      <name>isilab_main_billboard</name>
+      <uri>model://isilab_billboard</uri>
+      <pose>16.0 -12.0 0 0 0 -0.45</pose>
+    </include>
+
+    <spherical_coordinates>
+      <surface_model>EARTH_WGS84</surface_model>
+      <world_frame_orientation>ENU</world_frame_orientation>
+      <latitude_deg>47.397971057728974</latitude_deg>
+      <longitude_deg>8.546163739800146</longitude_deg>
+      <elevation>0</elevation>
+    </spherical_coordinates>
+
+    <!-- 50 DRONE X500 + LED LIGHT SHOW -->
+    <include>
+      <name>x500_1</name>
+      <uri>model://x500_leader_led</uri>
+      <pose>0.00 -1.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_2</name>
+      <uri>model://x500_swarm_red</uri>
+      <pose>-4.00 -7.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_3</name>
+      <uri>model://x500_swarm_red</uri>
+      <pose>-4.00 -5.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_4</name>
+      <uri>model://x500_swarm_red</uri>
+      <pose>-4.00 -3.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_5</name>
+      <uri>model://x500_swarm_red</uri>
+      <pose>-4.00 -1.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_6</name>
+      <uri>model://x500_swarm_red</uri>
+      <pose>-4.00 1.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_7</name>
+      <uri>model://x500_swarm_red</uri>
+      <pose>-4.00 3.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_8</name>
+      <uri>model://x500_swarm_red</uri>
+      <pose>-4.00 5.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_9</name>
+      <uri>model://x500_swarm_red</uri>
+      <pose>-4.00 7.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_10</name>
+      <uri>model://x500_swarm_red</uri>
+      <pose>-4.00 9.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_11</name>
+      <uri>model://x500_swarm_red</uri>
+      <pose>-2.00 -9.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_12</name>
+      <uri>model://x500_swarm_red</uri>
+      <pose>-2.00 -7.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_13</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>-2.00 -5.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_14</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>-2.00 -3.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_15</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>-2.00 -1.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_16</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>-2.00 1.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_17</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>-2.00 3.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_18</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>-2.00 5.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_19</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>-2.00 7.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_20</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>-2.00 9.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_21</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>0.00 -9.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_22</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>0.00 -7.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_23</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>0.00 -5.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_24</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>0.00 -3.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_25</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>-4.00 -9.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_26</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>0.00 1.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_27</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>0.00 3.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_28</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>0.00 5.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_29</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>0.00 7.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_30</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>0.00 9.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_31</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>2.00 -9.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_32</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>2.00 -7.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_33</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>2.00 -5.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_34</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>2.00 -3.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_35</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>2.00 -1.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_36</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>2.00 1.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_37</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>2.00 3.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_38</name>
+      <uri>model://x500_swarm_gold</uri>
+      <pose>2.00 5.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_39</name>
+      <uri>model://x500_swarm_cyan</uri>
+      <pose>2.00 7.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_40</name>
+      <uri>model://x500_swarm_cyan</uri>
+      <pose>2.00 9.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_41</name>
+      <uri>model://x500_swarm_cyan</uri>
+      <pose>4.00 -9.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_42</name>
+      <uri>model://x500_swarm_cyan</uri>
+      <pose>4.00 -7.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_43</name>
+      <uri>model://x500_swarm_cyan</uri>
+      <pose>4.00 -5.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_44</name>
+      <uri>model://x500_swarm_cyan</uri>
+      <pose>4.00 -3.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_45</name>
+      <uri>model://x500_swarm_cyan</uri>
+      <pose>4.00 -1.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_46</name>
+      <uri>model://x500_swarm_cyan</uri>
+      <pose>4.00 1.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_47</name>
+      <uri>model://x500_swarm_cyan</uri>
+      <pose>4.00 3.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_48</name>
+      <uri>model://x500_swarm_cyan</uri>
+      <pose>4.00 5.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_49</name>
+      <uri>model://x500_swarm_cyan</uri>
+      <pose>4.00 7.00 0.12 0 0 0</pose>
+    </include>
+    <include>
+      <name>x500_50</name>
+      <uri>model://x500_swarm_cyan</uri>
+      <pose>4.00 9.00 0.12 0 0 0</pose>
+    </include>
+  </world>
+</sdf>

@@ -104,43 +104,43 @@ namespace FlightConfig {
         constexpr float ALPHA                    = 0.5f;
 
         // --- Cấu hình vòng thái độ (Attitude ITSMC: Roll & Pitch) ---
-        // Hệ số sai số trạng thái k11 (khớp với mô hình MATLAB ke11 = 3.0)
-        constexpr float ATT_K11                  = 4.0f;
+        // Hệ số sai số trạng thái k11
+        constexpr float ATT_K11                  = 6.0f;
         // Hệ số tích phân mặt trượt k12 (Khử sai số tĩnh)
-        constexpr float ATT_K12                  = 0.15f;
-        // Hệ số chuyển mạch tuyến tính k2 (khớp với MATLAB ke2 = 5.0)
-        constexpr float ATT_K2                   = 4.0f;
-        // Hệ số chuyển mạch phi tuyến tanh k3 (giảm nhẹ để triệt tiêu chattering rung lắc khi đứng yên)
-        constexpr float ATT_K3                   = 0.02f;
+        constexpr float ATT_K12                  = 0.35f;
+        // Hệ số chuyển mạch tuyến tính k2
+        constexpr float ATT_K2                   = 5.5f;
+        // Hệ số chuyển mạch phi tuyến tanh k3
+        constexpr float ATT_K3                   = 0.12f;
         // Nghịch đảo ma trận quán tính điều khiển Be^-1
-        constexpr float ATT_B_INV                = 0.0035f;
+        constexpr float ATT_B_INV                = 0.0085f;
         // Bề dày lớp biên làm trơn phi_b (Boundary layer) mở rộng để làm trơn vùng chuyển mạch quanh e=0
-        constexpr float ATT_PHI_B                = 0.30f;
+        constexpr float ATT_PHI_B                = 0.25f;
         // Vùng chuyển tiếp tuyến tính quanh e=0 khử hoàn toàn dao động hình sin
-        constexpr float ATT_EPS_LIN              = 0.050f;
+        constexpr float ATT_EPS_LIN              = 0.040f;
         // Giới hạn tích phân chống bão hòa mặt trượt (rad)
-        constexpr float ATT_MAX_INTEGRAL         = 0.15f;
+        constexpr float ATT_MAX_INTEGRAL         = 0.25f;
 
         // --- Cấu hình trục xoay hướng (Yaw ITSMC) ---
-        constexpr float YAW_K11                  = 3.5f;
-        constexpr float YAW_K12                  = 0.12f;
-        constexpr float YAW_K2                   = 3.0f;
-        constexpr float YAW_K3                   = 0.02f;
-        constexpr float YAW_B_INV                = 0.012f;
+        constexpr float YAW_K11                  = 4.5f;
+        constexpr float YAW_K12                  = 0.25f;
+        constexpr float YAW_K2                   = 4.0f;
+        constexpr float YAW_K3                   = 0.08f;
+        constexpr float YAW_B_INV                = 0.018f;
         constexpr float YAW_PHI_B                = 0.25f;
         constexpr float YAW_EPS_LIN              = 0.040f;
-        constexpr float YAW_MAX_INTEGRAL         = 0.12f;
+        constexpr float YAW_MAX_INTEGRAL         = 0.20f;
 
         // --- Cấu hình vòng độ cao (Altitude ITSMC) ---
         // Bù lực nâng, vận tốc và độ cao theo ITSMC từ itsmc.m
-        constexpr float ALT_K11                  = 1.6f;
-        constexpr float ALT_K12                  = 0.25f;
-        constexpr float ALT_K2                   = 1.6f;
-        constexpr float ALT_K3                   = 0.06f;
-        constexpr float ALT_B_INV                = 0.075f;
-        constexpr float ALT_PHI_B                = 0.35f;
-        constexpr float ALT_EPS_LIN              = 0.06f;
-        constexpr float ALT_MAX_INTEGRAL         = 0.20f;
+        constexpr float ALT_K11                  = 2.0f;
+        constexpr float ALT_K12                  = 0.35f;
+        constexpr float ALT_K2                   = 2.0f;
+        constexpr float ALT_K3                   = 0.10f;
+        constexpr float ALT_B_INV                = 0.085f;
+        constexpr float ALT_PHI_B                = 0.30f;
+        constexpr float ALT_EPS_LIN              = 0.050f;
+        constexpr float ALT_MAX_INTEGRAL         = 0.25f;
     }
 
     // =====================================================================================

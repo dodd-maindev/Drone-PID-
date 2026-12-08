@@ -89,6 +89,11 @@ struct TrajectoryLogEntry {
 
     uint16_t wp_seq{0};
     int nav_mode{0}; // 1: GUIDED, 2: MISSION, 3: AUTO_LAND
+
+    float target_roll_deg{0.0f};
+    float target_pitch_deg{0.0f};
+    float err_roll_deg{0.0f};
+    float err_pitch_deg{0.0f};
 };
 
 /**
